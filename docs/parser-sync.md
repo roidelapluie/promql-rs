@@ -455,10 +455,21 @@ limitation back into upstream's single-lexer-with-a-flag shape.
   forces the question: modal lexing is exactly what a regex/DFA lexer
   cannot express, and the workarounds it needs (a second file, token-id
   aliases) get more expensive every time upstream touches `lex.go`.
-- `HIST` has no lookahead, so a descriptor key not followed by `:`
-  lexes and then fails in the grammar, rather than in the lexer with
-  upstream's "missing `:` for histogram descriptor". Series errors are
-  `Err(())` either way, so only the message differs.
+- `series.l` still differs from `lexHistogram` and `lexBuckets` on a
+  few inputs no corpus line uses. Checked against Go's
+  `ParseSeriesDesc` over every corpus line plus edge cases:
+  - `[-Inf]` and `[-NaN]` in a bucket list parse here; upstream's
+    `lexBuckets` sends `-` to `lexNumber`, which rejects a word.
+  - `[-.5]` is rejected here, because a histogram number starts with a
+    digit; upstream's `lexNumber` takes the leading dot after `-`.
+  - A key not followed by `:` fails in the grammar rather than in the
+    lexer, since `HIST` has no lookahead. Series errors are `Err(())`
+    either way, so only the message differs.
+  - Runs stop at `x1000000`, histogram runs included (`MAX_REPEAT_COUNT`
+    in `actions.rs`).
+  - `NaN` parses with the canonical payload `0x7ff8000000000000`; Go's
+    `math.NaN()` is `0x7ff8000000000001`. Both are ordinary NaN, and
+    neither is the StaleNaN `stale` gives.
 - Extend structural recognizers with per-release "known-quirks" entries
   (e.g. upstream-v3.5 reshuffled duration expression rules; recognizer
   knows to treat that transition specially). Only needed if we see the

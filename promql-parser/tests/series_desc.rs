@@ -5,7 +5,10 @@
 //! `parser.ParseSeriesDesc` over the full
 //! `promql/promqltest/testdata` corpus: of 1015 distinct series lines,
 //! all 787 non-histogram lines produce identical labels and values.
-//! The native-histogram cases port upstream's `TestParseHistogramSeries`.
+//! The native-histogram cases port upstream's `TestParseHistogramSeries`;
+//! the corpus's 450 distinct `{{...}}` lines were cross-checked the same
+//! way, comparing `TestExpression` output, and the edge cases below carry
+//! the values Go's `ParseSeriesDesc` gives for them.
 
 use promql_model::histogram::{CounterResetHint, FloatHistogram, Span};
 use promql_parser::{parse_series_desc, SeriesDescription};
@@ -497,4 +500,51 @@ fn histogram_rejects_bad_descriptions() {
     ] {
         assert!(parse_series_desc(input).is_err(), "{input}");
     }
+}
+
+/// `int` reads `uint`, but only an `x<count>` run is bounded: upstream
+/// takes any u64 offset or schema and truncates it to int32.
+#[test]
+fn histogram_int_is_not_bounded_like_a_repeat_count() {
+    let h = &hists("{} {{offset:2000000 buckets:[1]}}")[0];
+    assert_eq!(h.positive_spans, span(2_000_000, 1));
+    let h = &hists("{} {{offset:-2000000 buckets:[1]}}")[0];
+    assert_eq!(h.positive_spans, span(-2_000_000, 1));
+    // Go: int32(int64(4294967297)) == 1.
+    assert_eq!(hists("{} {{schema:4294967297}}")[0].schema, 1);
+    assert_eq!(hists("{} {{schema:-9223372036854775808}}")[0].schema, 0);
+    assert_eq!(hists("{} {{schema:18446744073709551615}}")[0].schema, -1);
+    // The run bound still holds for histograms.
+    assert!(parse_series_desc("{} {{sum:1}}x1000001").is_err());
+    assert!(parse_series_desc("{} {{sum:1}}+{{sum:1}}x1000001").is_err());
+}
+
+/// Go's `scanNumber` takes `_` between digits and a trailing `.`, and
+/// `number()` parses with base 0 (`0_10` is octal).
+#[test]
+fn numbers_take_digit_separators_and_a_trailing_dot() {
+    assert_eq!(floats(&parse("{} 1_000.5")), [1000.5]);
+    assert_eq!(floats(&parse("{} 1_0e3")), [10000.0]);
+    assert_eq!(floats(&parse("{} 1.5_5")), [1.55]);
+    assert_eq!(floats(&parse("{} 0_10")), [8.0]);
+    assert_eq!(floats(&parse("{} 1.")), [1.0]);
+    assert_eq!(floats(&parse("{} 1_0+1_0x1")), [10.0, 20.0]);
+    assert_eq!(hists("{} {{sum:1_000.5}}")[0].sum, 1000.5);
+    assert_eq!(
+        hists("{} {{buckets:[1_0 2_0]}}")[0].positive_buckets,
+        [10.0, 20.0]
+    );
+    for input in ["{} 1__0", "{} 1_", "{} _1", "{} {{schema:1_0}}"] {
+        assert!(parse_series_desc(input).is_err(), "{input}");
+    }
+}
+
+/// Inside `{{...}}` and `[...]` a number starts with a digit, as in
+/// upstream's `lexHistogram` and `lexBuckets`.
+#[test]
+fn histogram_numbers_do_not_start_with_a_dot() {
+    for input in ["{} {{sum:.5}}", "{} {{sum:-.5}}", "{} {{buckets:[.5]}}"] {
+        assert!(parse_series_desc(input).is_err(), "{input}");
+    }
+    assert_eq!(floats(&parse("{} .5")), [0.5]);
 }

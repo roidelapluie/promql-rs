@@ -1086,8 +1086,7 @@ pub fn extend_values(
 /// uint` loop is `i < $3`, not `i <= $3`, so `_x5` yields exactly 5
 /// omitted points while `1x5` yields 6.
 ///
-/// `count` is bounded by [`MAX_REPEAT_COUNT`] in [`parse_uint`], the
-/// only rule that produces it.
+/// `count` is bounded by [`MAX_REPEAT_COUNT`] in [`repeat_count`].
 pub fn repeat_omitted(count: u64) -> Vec<SequenceValue> {
     vec![SequenceValue::omitted(); count as usize]
 }
@@ -1098,9 +1097,8 @@ pub fn repeat_omitted(count: u64) -> Vec<SequenceValue> {
 /// `count + 1` points: "Add an additional value for time 0, which we
 /// ignore in tests". So `46.00+13.00x40` is 41 values, not 40.
 ///
-/// `count` is bounded by [`MAX_REPEAT_COUNT`] in [`parse_uint`], the
-/// only rule that produces it; that is what makes the `count + 1`
-/// below safe from overflow.
+/// `count` is bounded by [`MAX_REPEAT_COUNT`] in [`repeat_count`]; that
+/// is what makes the `count + 1` below safe from overflow.
 pub fn series_repeat(start: f64, step: f64, count: u64) -> Vec<SequenceValue> {
     let mut out = Vec::with_capacity(count as usize + 1);
     let mut val = start;
@@ -1306,17 +1304,20 @@ fn histograms_series(
 /// One run only; chained runs are bounded by [`MAX_DESCRIPTION_VALUES`].
 const MAX_REPEAT_COUNT: u64 = 1_000_000;
 
-/// `uint : NUMBER` — the repetition count after `x`.
-///
-/// Rejects counts above [`MAX_REPEAT_COUNT`], which is what keeps
-/// [`series_repeat`] and [`repeat_omitted`] from being handed a value
-/// they cannot allocate for. Both reach their count through this rule,
-/// so bounding it here covers both.
+/// `uint : NUMBER` — a run's `x<count>`, or the magnitude of an `int`.
+/// Runs bound it with [`repeat_count`].
 pub fn parse_uint<'l, 'i: 'l>(lexer: &'l L<'l, 'i>, lx: Result<Lx, Lx>) -> Result<u64, ()> {
-    let count = lexer
+    lexer
         .span_str(lx.map_err(|_| ())?.span())
         .parse::<u64>()
-        .map_err(|_| ())?;
+        .map_err(|_| ())
+}
+
+/// The `x<count>` of a run. Upstream bounds nothing; this is what keeps
+/// a run's `count + 1` points from overflowing. Applied here rather than
+/// in [`parse_uint`] because `int` (a histogram `schema` or `offset`)
+/// reads `uint` too, and upstream takes any u64 there.
+pub fn repeat_count(count: u64) -> Result<u64, ()> {
     if count > MAX_REPEAT_COUNT {
         return Err(());
     }

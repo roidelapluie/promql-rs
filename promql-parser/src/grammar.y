@@ -285,14 +285,14 @@ series_values -> Result<Vec<SequenceValue>, ()>:
 
 series_item -> Result<Vec<SequenceValue>, ()>:
     'BLANK' { Ok(vec![SequenceValue::omitted()]) }
-  | 'BLANK' 'TIMES' uint { Ok(actions::repeat_omitted($3?)) }
+  | 'BLANK' 'TIMES' uint { Ok(actions::repeat_omitted(actions::repeat_count($3?)?)) }
   | series_value { Ok(vec![SequenceValue::value($1?)]) }
-  | series_value 'TIMES' uint { Ok(actions::series_repeat($1?, 0.0, $3?)) }
-  | series_value signed_number 'TIMES' uint { Ok(actions::series_repeat($1?, $2?, $4?)) }
+  | series_value 'TIMES' uint { Ok(actions::series_repeat($1?, 0.0, actions::repeat_count($3?)?)) }
+  | series_value signed_number 'TIMES' uint { Ok(actions::series_repeat($1?, $2?, actions::repeat_count($4?)?)) }
   | histogram_series_value { Ok(vec![actions::histogram_sequence_value($1?)]) }
-  | histogram_series_value 'TIMES' uint { Ok(actions::histogram_repeat($1?, $3?)) }
-  | histogram_series_value 'ADD' histogram_series_value 'TIMES' uint { actions::histograms_increase_series($1?, $3?, $5?) }
-  | histogram_series_value 'SUB' histogram_series_value 'TIMES' uint { actions::histograms_decrease_series($1?, $3?, $5?) }
+  | histogram_series_value 'TIMES' uint { Ok(actions::histogram_repeat($1?, actions::repeat_count($3?)?)) }
+  | histogram_series_value 'ADD' histogram_series_value 'TIMES' uint { actions::histograms_increase_series($1?, $3?, actions::repeat_count($5?)?) }
+  | histogram_series_value 'SUB' histogram_series_value 'TIMES' uint { actions::histograms_decrease_series($1?, $3?, actions::repeat_count($5?)?) }
   ;
 
 series_value -> Result<f64, ()>:
@@ -437,7 +437,7 @@ uint -> Result<u64, ()>:
   ;
 
 int -> Result<i64, ()>:
-    'SUB' uint { Ok(-($2? as i64)) }
+    'SUB' uint { Ok(($2? as i64).wrapping_neg()) }
   | uint { Ok($1? as i64) }
   ;
 

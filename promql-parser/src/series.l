@@ -20,7 +20,7 @@
 <SERIES>x "TIMES"
 <SERIES>_ "BLANK"
 <SERIES>stale "STALE"
-<SERIES>([0-9]+\.[0-9]+([eE][+\-]?[0-9]+)?|[0-9]+([eE][+\-]?[0-9]+)?|\.[0-9]+([eE][+\-]?[0-9]+)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "NUMBER"
+<SERIES>([0-9]+(_[0-9]+)*(\.([0-9]+(_[0-9]+)*)?)?([eE][+\-]?[0-9]+(_[0-9]+)*)?|\.[0-9]+(_[0-9]+)*([eE][+\-]?[0-9]+(_[0-9]+)*)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "NUMBER"
 <SERIES>\+ "ADD"
 <SERIES>- "SUB"
 
@@ -43,11 +43,11 @@
 <HIST>: "COLON"
 <HIST>- "HIST_SUB"
 <HIST>x "HIST_TIMES"
-<HIST>([0-9]+\.[0-9]+([eE][+\-]?[0-9]+)?|[0-9]+([eE][+\-]?[0-9]+)?|\.[0-9]+([eE][+\-]?[0-9]+)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "HIST_NUMBER"
+<HIST>([0-9]+(_[0-9]+)*(\.([0-9]+(_[0-9]+)*)?)?([eE][+\-]?[0-9]+(_[0-9]+)*)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "HIST_NUMBER"
 <HIST>\[ <BUCKETS>"LBRACKET"
 <HIST>\}\} <SERIES>"CLOSE_HIST"
 
 <BUCKETS>[ \t]+ "BUCKET_SPACE"
 <BUCKETS>- "BUCKET_SUB"
-<BUCKETS>([0-9]+\.[0-9]+([eE][+\-]?[0-9]+)?|[0-9]+([eE][+\-]?[0-9]+)?|\.[0-9]+([eE][+\-]?[0-9]+)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "BUCKET_NUMBER"
+<BUCKETS>([0-9]+(_[0-9]+)*(\.([0-9]+(_[0-9]+)*)?)?([eE][+\-]?[0-9]+(_[0-9]+)*)?|[Nn][Aa][Nn]|[Ii][Nn][Ff]) "BUCKET_NUMBER"
 <BUCKETS>\] <HIST>"RBRACKET"
