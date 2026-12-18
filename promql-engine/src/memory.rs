@@ -200,7 +200,9 @@ impl MemorySeriesSource {
     /// Seed from promqltest series descriptions the way upstream's
     /// `load` does: value `i` sits at `i * interval` from the epoch, an
     /// omitted value (`_`) emits no sample, and `stale` is already a
-    /// StaleNaN payload courtesy of the parser.
+    /// StaleNaN payload courtesy of the parser. A native-histogram point
+    /// (`{{...}}`) emits no sample either: the engine has no histogram
+    /// samples yet.
     ///
     /// The corpus repeats lines on purpose, so lines with equal labels
     /// merge, the later one winning any timestamp both define. That is
@@ -230,7 +232,11 @@ impl MemorySeriesSource {
                 }
             }
             let samples = merged.entry(labels).or_default();
-            for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
+            // A native histogram has no float to store until the engine
+            // carries histogram samples: skip it rather than store `value`,
+            // which is 0 for a histogram point.
+            let floats = sd.values.iter().enumerate();
+            for (i, v) in floats.filter(|(_, v)| !v.omitted && v.histogram.is_none()) {
                 samples.insert(i as i64 * interval_ms, v.value);
             }
         }
@@ -921,6 +927,16 @@ mod tests {
         assert_eq!(src.series().len(), 1);
         assert_eq!(src.series()[0].timestamps(), [0, 1000, 2000, 3000]);
         assert_eq!(src.series()[0].values(), [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// A histogram point has `value` 0; storing it would invent a
+    /// float sample.
+    #[test]
+    fn a_histogram_point_emits_no_sample() {
+        let sd = promql_parser::parse_series_desc("foo 1 {{sum:5 count:2}} 3").unwrap();
+        let src = MemorySeriesSource::from_descriptions(&[sd], 1.0);
+        assert_eq!(src.series()[0].timestamps(), [0, 2000]);
+        assert_eq!(src.series()[0].values(), [1.0, 3.0]);
     }
 
     /// `parse_series_desc` already retains only non-empty-valued matchers

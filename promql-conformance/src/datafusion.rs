@@ -173,7 +173,11 @@ fn merge(load: &[LoadedSeries<'_>]) -> Vec<promql_engine::Series> {
             }
 
             let samples = merged.entry(labels).or_default();
-            for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
+            // A native histogram has no float to store until the engine
+            // carries histogram samples: skip it rather than store `value`,
+            // which is 0 for a histogram point.
+            let floats = sd.values.iter().enumerate();
+            for (i, v) in floats.filter(|(_, v)| !v.omitted && v.histogram.is_none()) {
                 samples.insert(i as i64 * interval_ms, v.value);
             }
         }
