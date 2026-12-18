@@ -13,7 +13,7 @@
 //!
 //! Current scope: the subset invoked by the core expression and series
 //! description grammars (see `src/grammar.y` for the matching rule
-//! coverage). Helpers for histogram descriptors, fill modifiers, and
+//! coverage). Helpers for fill modifiers and
 //! duration-expression arithmetic are not yet implemented.
 
 // Every action returns `Result<T, ()>`: that is grmtools' convention for
@@ -21,6 +21,8 @@
 // failed, error recovery takes over". The error type is fixed by the
 // generated parser, so there is nothing richer to return here.
 #![allow(clippy::result_unit_err)]
+
+use std::sync::Arc;
 
 use cfgrammar::Span;
 use lrlex::{DefaultLexeme, DefaultLexerTypes};
@@ -34,6 +36,7 @@ use crate::ast::{
 use crate::context::ParserCtx;
 use crate::posrange::{Pos, PositionRange};
 use crate::token::ItemType;
+use promql_model::histogram::{CounterResetHint, FloatHistogram, Span as BucketSpan};
 
 /// Two-lifetime trait-object alias for the lexer trait grmtools passes
 /// into every action. `'l` is the borrow lifetime (the `&'l dyn …`),
@@ -1116,6 +1119,177 @@ pub fn stale_value<'l, 'i: 'l>(lexer: &'l L<'l, 'i>, lx: Result<Lx, Lx>) -> Resu
         return Err(());
     }
     Ok(f64::from_bits(STALE_NAN))
+}
+
+// -------- native-histogram descriptors --------
+
+/// One value of a histogram descriptor key. Upstream keeps them in a
+/// `map[string]any`; the variants are the dynamic types it asserts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DescValue {
+    Int(i64),
+    Float(f64),
+    Floats(Vec<f64>),
+    Hint(CounterResetHint),
+}
+
+/// The keys of one `{{...}}` descriptor. Upstream: the
+/// `map[string]any` that `newMap` and `mergeMaps` build. A descriptor
+/// has at most eleven keys, so a vector beats a map.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HistogramDesc(Vec<(&'static str, DescValue)>);
+
+impl HistogramDesc {
+    pub fn item(key: &'static str, value: DescValue) -> Self {
+        Self(vec![(key, value)])
+    }
+
+    fn get(&self, key: &str) -> Option<&DescValue> {
+        self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+}
+
+/// A built histogram and whether its descriptor set
+/// `counter_reset_hint`. Upstream threads the flag through the parser as
+/// `lastHistogramCounterResetHintSet`; returning it keeps it attached to
+/// the histogram it describes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistogramValue {
+    pub histogram: FloatHistogram,
+    pub counter_reset_hint_set: bool,
+}
+
+/// Upstream: `mergeMaps`. A key given twice is a parse error.
+pub fn merge_maps(mut left: HistogramDesc, right: HistogramDesc) -> Result<HistogramDesc, ()> {
+    for (key, value) in right.0 {
+        if left.get(key).is_some() {
+            return Err(());
+        }
+        left.0.push((key, value));
+    }
+    Ok(left)
+}
+
+/// Upstream: `buildHistogramFromMap`. The grammar gives each key its
+/// type, so upstream's type-assertion errors cannot happen here.
+pub fn build_histogram_from_map(desc: HistogramDesc) -> Result<HistogramValue, ()> {
+    let mut h = FloatHistogram::default();
+    let float = |key| match desc.get(key) {
+        Some(DescValue::Float(f)) => *f,
+        _ => 0.0,
+    };
+    if let Some(DescValue::Int(schema)) = desc.get("schema") {
+        // Go: `int32(schema)`, which truncates.
+        h.schema = *schema as i32;
+    }
+    h.sum = float("sum");
+    h.count = float("count");
+    h.zero_count = float("z_bucket");
+    h.zero_threshold = float("z_bucket_w");
+    if let Some(DescValue::Floats(custom)) = desc.get("custom_values") {
+        h.custom_values = custom.as_slice().into();
+    }
+    let counter_reset_hint_set = match desc.get("counter_reset_hint") {
+        Some(DescValue::Hint(hint)) => {
+            h.counter_reset_hint = *hint;
+            true
+        }
+        _ => false,
+    };
+    (h.positive_buckets, h.positive_spans) = buckets_and_spans(&desc, "buckets", "offset");
+    (h.negative_buckets, h.negative_spans) = buckets_and_spans(&desc, "n_buckets", "n_offset");
+    Ok(HistogramValue {
+        histogram: h,
+        counter_reset_hint_set,
+    })
+}
+
+/// Upstream: `buildHistogramBucketsAndSpans`: one span covering every
+/// bucket, starting at the offset.
+fn buckets_and_spans(
+    desc: &HistogramDesc,
+    buckets: &str,
+    offset: &str,
+) -> (Vec<f64>, Vec<BucketSpan>) {
+    let buckets = match desc.get(buckets) {
+        Some(DescValue::Floats(b)) => b.clone(),
+        _ => Vec::new(),
+    };
+    let offset = match desc.get(offset) {
+        // Go: `int32(val)`, which truncates.
+        Some(DescValue::Int(o)) => *o as i32,
+        _ => 0,
+    };
+    let spans = if buckets.is_empty() {
+        Vec::new()
+    } else {
+        vec![BucketSpan {
+            offset,
+            length: buckets.len() as u32,
+        }]
+    };
+    (buckets, spans)
+}
+
+/// `series_item : histogram_series_value`. Upstream:
+/// `newHistogramSequenceValue`.
+pub fn histogram_sequence_value(h: HistogramValue) -> SequenceValue {
+    SequenceValue::histogram(Arc::new(h.histogram), h.counter_reset_hint_set)
+}
+
+/// `{{...}}x<count>`: `count + 1` copies of one histogram, as
+/// [`series_repeat`] emits `count + 1` floats.
+pub fn histogram_repeat(h: HistogramValue, count: u64) -> Vec<SequenceValue> {
+    vec![histogram_sequence_value(h); count as usize + 1]
+}
+
+/// `{{base}}+{{inc}}x<count>`. Upstream: `histogramsIncreaseSeries`.
+pub fn histograms_increase_series(
+    base: HistogramValue,
+    inc: HistogramValue,
+    times: u64,
+) -> Result<Vec<SequenceValue>, ()> {
+    histograms_series(base, inc, times, |a, b| {
+        a.add(b).map(|_| ()).map_err(|_| ())
+    })
+}
+
+/// `{{base}}-{{inc}}x<count>`. Upstream: `histogramsDecreaseSeries`.
+pub fn histograms_decrease_series(
+    base: HistogramValue,
+    inc: HistogramValue,
+    times: u64,
+) -> Result<Vec<SequenceValue>, ()> {
+    histograms_series(base, inc, times, |a, b| {
+        a.sub(b).map(|_| ()).map_err(|_| ())
+    })
+}
+
+/// Upstream: `histogramsSeries`. Every point takes the hint flag of
+/// `inc`, the histogram built last, as upstream reads
+/// `lastHistogramCounterResetHintSet` after building both.
+fn histograms_series(
+    base: HistogramValue,
+    inc: HistogramValue,
+    times: u64,
+    combine: impl Fn(&mut FloatHistogram, &FloatHistogram) -> Result<(), ()>,
+) -> Result<Vec<SequenceValue>, ()> {
+    let hint_set = inc.counter_reset_hint_set;
+    let inc = inc.histogram;
+    let mut cur = Arc::new(base.histogram);
+    let mut out = Vec::with_capacity(times as usize + 1);
+    out.push(SequenceValue::histogram(cur.clone(), hint_set));
+    for _ in 1..=times {
+        if cur.schema > inc.schema {
+            // "cannot merge from schema {inc} to {cur}"
+            return Err(());
+        }
+        let mut next = (*cur).clone();
+        combine(&mut next, &inc)?;
+        cur = Arc::new(next);
+        out.push(SequenceValue::histogram(cur.clone(), hint_set));
+    }
+    Ok(out)
 }
 
 /// Upper bound on an `x<count>` repetition.

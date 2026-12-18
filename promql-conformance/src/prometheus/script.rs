@@ -484,7 +484,7 @@ fn parse_eval(file: &str, lines: &[&str], i: usize) -> Result<(usize, Eval), Err
         // that `ordered` positions stay faithful to the source text.
         pos += 1;
 
-        let Ok(desc) = promql_parser::parse_series_desc(row) else {
+        let Some(desc) = parse_float_series(row) else {
             // A known gap is not a broken corpus. Anything else is a
             // parser bug worth seeing, so `Unsupported::of` keeps the
             // two apart.
@@ -682,8 +682,9 @@ pub struct UnsupportedLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A `{{schema:1 ...}}` native-histogram descriptor. The grammar
-    /// rules behind those are still on `promql-sync`'s skip list.
+    /// A `{{schema:1 ...}}` native-histogram descriptor. The parser
+    /// reads them, but the engine has no histogram samples yet, so
+    /// [`parse_float_series`] keeps them out.
     NativeHistogram,
     /// A series carrying start timestamps, `name{…}@st` followed by
     /// per-sample start offsets (`start_timestamps.test`). Upstream's
@@ -734,6 +735,16 @@ impl Unsupported {
     }
 }
 
+/// Parse a series line the engine can load: one without native
+/// histograms. A line holding a `{{...}}` point would otherwise reach
+/// the loader, which reads only `value` and would store `0` in its
+/// place.
+fn parse_float_series(line: &str) -> Option<promql_parser::SeriesDescription> {
+    promql_parser::parse_series_desc(line)
+        .ok()
+        .filter(|sd| sd.values.iter().all(|v| v.histogram.is_none()))
+}
+
 /// Split a load block into its directive and its series lines.
 ///
 /// A line that fails to parse is recorded rather than raised: a native
@@ -759,9 +770,9 @@ fn parse_load_block(file: &str, line: usize, raw: &str) -> Result<LoadBlock, Err
         })?;
 
     let series = lines
-        .map(|l| match promql_parser::parse_series_desc(l) {
-            Ok(sd) => SeriesLine::Parsed(sd),
-            Err(_) => SeriesLine::Unsupported(UnsupportedLine {
+        .map(|l| match parse_float_series(l) {
+            Some(sd) => SeriesLine::Parsed(sd),
+            None => SeriesLine::Unsupported(UnsupportedLine {
                 text: l.to_string(),
                 reason: Unsupported::of(l),
             }),
@@ -777,7 +788,17 @@ fn parse_load_block(file: &str, line: usize, raw: &str) -> Result<LoadBlock, Err
 
 #[cfg(test)]
 mod tests {
-    use super::Unsupported;
+    use super::{parse_float_series, Unsupported};
+
+    /// The parser reads native histograms, but the loader stores only
+    /// floats: a histogram line must stay a known gap.
+    #[test]
+    fn histogram_lines_stay_out_of_the_loader() {
+        assert!(promql_parser::parse_series_desc("{} {{schema:1 sum:5 count:4}}").is_ok());
+        assert!(parse_float_series("{} {{schema:1 sum:5 count:4}}").is_none());
+        assert!(parse_float_series("m 1 {{sum:2}}").is_none());
+        assert!(parse_float_series("m 1 2").is_some());
+    }
 
     #[test]
     fn unreadable_lines_are_filed_under_their_gap() {

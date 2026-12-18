@@ -5,9 +5,9 @@
 //! `parser.ParseSeriesDesc` over the full
 //! `promql/promqltest/testdata` corpus: of 1015 distinct series lines,
 //! all 787 non-histogram lines produce identical labels and values.
-//! The 228 native-histogram lines are the known gap (see
-//! `rejects_native_histograms`).
+//! The native-histogram cases port upstream's `TestParseHistogramSeries`.
 
+use promql_model::histogram::{CounterResetHint, FloatHistogram, Span};
 use promql_parser::{parse_series_desc, SeriesDescription};
 
 fn parse(input: &str) -> SeriesDescription {
@@ -148,13 +148,6 @@ fn special_floats() {
 }
 
 #[test]
-fn rejects_native_histograms() {
-    // The `{{...}}` alternatives of `series_item` reference rules still
-    // on the sidecar's skip list, so they are not parsed yet.
-    assert!(parse_series_desc("metric {{schema:1 sum:3 count:2}}").is_err());
-}
-
-#[test]
 fn rejects_non_stale_identifier() {
     assert!(parse_series_desc("metric 1 bogus").is_err());
 }
@@ -251,4 +244,257 @@ fn parse_metric_rejects_a_value_sequence() {
     // A metric is the label set alone; the trailing values belong to
     // `parse_series_desc`.
     assert!(promql_parser::parse_metric("metric 1 2 3").is_err());
+}
+
+// -------- native histograms: upstream `TestParseHistogramSeries` --------
+
+fn hists(input: &str) -> Vec<FloatHistogram> {
+    parse(input)
+        .values
+        .iter()
+        .map(|v| (**v.histogram.as_ref().expect("a histogram point")).clone())
+        .collect()
+}
+
+fn span(offset: i32, length: u32) -> Vec<Span> {
+    vec![Span { offset, length }]
+}
+
+/// `schema:1` with the given positive buckets in one span from 0.
+fn buckets(schema: i32, b: &[f64]) -> FloatHistogram {
+    FloatHistogram {
+        schema,
+        positive_buckets: b.to_vec(),
+        positive_spans: span(0, b.len() as u32),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn histogram_empty() {
+    assert_eq!(hists("{} {{}}"), [FloatHistogram::default()]);
+    assert_eq!(hists("{} {{ }}"), [FloatHistogram::default()]);
+}
+
+#[test]
+fn histogram_all_properties() {
+    let want = FloatHistogram {
+        schema: 1,
+        sum: 0.3,
+        count: 3.1,
+        zero_count: 7.1,
+        zero_threshold: 0.05,
+        positive_buckets: vec![5.1, 10.0, 7.0],
+        positive_spans: span(3, 3),
+        negative_buckets: vec![4.1, 5.0],
+        negative_spans: span(5, 2),
+        counter_reset_hint: CounterResetHint::GaugeType,
+        ..Default::default()
+    };
+    assert_eq!(
+        hists("{} {{schema:1 sum:0.3 count:3.1 z_bucket:7.1 z_bucket_w:0.05 buckets:[5.1 10 7] offset:3 n_buckets:[4.1 5] n_offset:5 counter_reset_hint:gauge}}"),
+        [want]
+    );
+}
+
+#[test]
+fn histogram_all_properties_with_spaces() {
+    let want = FloatHistogram {
+        schema: 1,
+        sum: 0.3,
+        count: 3.0,
+        zero_count: 7.0,
+        zero_threshold: 5.0,
+        positive_buckets: vec![5.0, 10.0, 7.0],
+        positive_spans: span(-3, 3),
+        negative_buckets: vec![4.0, 5.0],
+        negative_spans: span(5, 2),
+        counter_reset_hint: CounterResetHint::GaugeType,
+        ..Default::default()
+    };
+    assert_eq!(
+        hists("{} {{schema:1  sum:0.3  count:3  z_bucket:7 z_bucket_w:5 buckets:[5 10  7  ] offset:-3  n_buckets:[4 5]  n_offset:5  counter_reset_hint:gauge  }}"),
+        [want]
+    );
+}
+
+#[test]
+fn histogram_negative_values() {
+    let want = FloatHistogram {
+        schema: 1,
+        sum: -0.3,
+        count: -3.1,
+        zero_count: -7.1,
+        zero_threshold: 0.05,
+        positive_buckets: vec![-5.1, -10.0, -7.0],
+        positive_spans: span(-3, 3),
+        negative_buckets: vec![-4.1, -5.0],
+        negative_spans: span(-5, 2),
+        counter_reset_hint: CounterResetHint::GaugeType,
+        ..Default::default()
+    };
+    assert_eq!(
+        hists("{} {{schema:1 sum:-0.3 count:-3.1 z_bucket:-7.1 z_bucket_w:0.05 buckets:[-5.1 -10 -7] offset:-3 n_buckets:[-4.1 -5] n_offset:-5 counter_reset_hint:gauge}}"),
+        [want]
+    );
+}
+
+#[test]
+fn histogram_custom_values() {
+    let want = FloatHistogram {
+        schema: -53,
+        custom_values: vec![1.0, 2.0].into(),
+        positive_buckets: vec![3.0, 4.0],
+        positive_spans: span(0, 2),
+        ..Default::default()
+    };
+    assert_eq!(
+        hists("{} {{schema:-53 custom_values:[1 2] buckets:[3 4]}}"),
+        [want]
+    );
+}
+
+#[test]
+fn histogram_static_series() {
+    let h = buckets(1, &[5.0, 10.0, 7.0]);
+    assert_eq!(
+        hists("{} {{buckets:[5 10 7] schema:1}}x2"),
+        [h.clone(), h.clone(), h.clone()]
+    );
+    assert_eq!(
+        hists("{} {{buckets:[5 10 7] schema:1}}x0"),
+        std::slice::from_ref(&h)
+    );
+    assert_eq!(hists("{} {{buckets:[5 10 7] schema:1}}"), [h]);
+}
+
+#[test]
+fn histogram_two_explicit() {
+    assert_eq!(
+        hists("{} {{buckets:[5 10 7] schema:1}} {{buckets:[1 2 3] schema:1}}"),
+        [buckets(1, &[5.0, 10.0, 7.0]), buckets(1, &[1.0, 2.0, 3.0])]
+    );
+}
+
+#[test]
+fn histogram_increment_with_different_schemas() {
+    assert_eq!(
+        hists("{} {{buckets:[5] schema:0}}+{{buckets:[1 2] schema:1}}x2"),
+        [
+            buckets(0, &[5.0]),
+            buckets(0, &[6.0, 2.0]),
+            buckets(0, &[7.0, 4.0]),
+        ]
+    );
+}
+
+#[test]
+fn histogram_two_different_increments() {
+    let sum = |sum| FloatHistogram {
+        sum,
+        ..Default::default()
+    };
+    assert_eq!(
+        hists("{} {{sum:1}}+{{sum:1}}x2 {{sum:2}}+{{sum:2}}x2"),
+        [sum(1.0), sum(2.0), sum(3.0), sum(2.0), sum(4.0), sum(6.0)]
+    );
+}
+
+#[test]
+fn histogram_decrement() {
+    assert_eq!(
+        hists("{} {{buckets:[5 10 7] schema:1}}-{{buckets:[1 2 3] schema:1}}x2"),
+        [
+            buckets(1, &[5.0, 10.0, 7.0]),
+            buckets(1, &[4.0, 8.0, 4.0]),
+            buckets(1, &[3.0, 6.0, 1.0]),
+        ]
+    );
+}
+
+#[test]
+fn histogram_increment_x0() {
+    assert_eq!(
+        hists("{} {{buckets:[5 10 7] schema:1}}+{{buckets:[1 2 3] schema:1}}x0"),
+        [buckets(1, &[5.0, 10.0, 7.0])]
+    );
+}
+
+#[test]
+fn histogram_counter_reset_hints() {
+    for (word, hint) in [
+        ("unknown", CounterResetHint::UnknownCounterReset),
+        ("reset", CounterResetHint::CounterReset),
+        ("not_reset", CounterResetHint::NotCounterReset),
+        ("gauge", CounterResetHint::GaugeType),
+    ] {
+        let sd = parse(&format!("{{}} {{{{counter_reset_hint:{word}}}}}"));
+        let v = &sd.values[0];
+        assert_eq!(
+            v.histogram.as_ref().unwrap().counter_reset_hint,
+            hint,
+            "{word}"
+        );
+        assert!(v.counter_reset_hint_set, "{word}");
+    }
+    assert!(!parse("{} {{sum:1}}").values[0].counter_reset_hint_set);
+}
+
+/// Upstream reads the hint flag after building both histograms of a
+/// run, so every point takes the increment's flag.
+#[test]
+fn histogram_run_takes_the_increment_hint_flag() {
+    let set = |input| -> Vec<bool> {
+        parse(input)
+            .values
+            .iter()
+            .map(|v| v.counter_reset_hint_set)
+            .collect()
+    };
+    assert_eq!(
+        set("{} {{sum:1 counter_reset_hint:gauge}}+{{sum:1}}x1"),
+        [false, false]
+    );
+    assert_eq!(
+        set("{} {{sum:1}}+{{sum:1 counter_reset_hint:gauge}}x1"),
+        [true, true]
+    );
+}
+
+#[test]
+fn histogram_with_float_values_and_labels() {
+    let sd = parse(r#"metric{a="b"} 1 {{sum:2}} _ 3"#);
+    assert_eq!(labels(&sd), [("__name__", "metric"), ("a", "b")]);
+    assert_eq!(sd.values.len(), 4);
+    assert_eq!(sd.values[0].value, 1.0);
+    assert_eq!(sd.values[1].histogram.as_ref().unwrap().sum, 2.0);
+    assert!(sd.values[2].omitted);
+    assert_eq!(sd.values[3].value, 3.0);
+}
+
+#[test]
+fn histogram_rejects_bad_descriptions() {
+    for input in [
+        // Second one is smaller: "cannot merge from schema 0 to 1".
+        "{} {{buckets:[5 10 7] schema:1}}+{{buckets:[1 2 3] schema:0}}x2",
+        // Duplicate key.
+        "{} {{schema:1 schema:1}}",
+        // Unknown property.
+        "{} {{foo:1}}",
+        // Space before `:`.
+        "{} {{schema :1}}",
+        // Space after `:`.
+        "{} {{schema: 1}}",
+        // Space after `[`.
+        "{} {{buckets:[ 1]}}",
+        // Space after `{{`.
+        "{} {{ schema:1}}",
+        // Invalid counter reset hint value.
+        "{} {{counter_reset_hint:foo}}",
+        // Unterminated.
+        "{} {{schema:1",
+        "{} {{buckets:[1 2}}",
+    ] {
+        assert!(parse_series_desc(input).is_err(), "{input}");
+    }
 }

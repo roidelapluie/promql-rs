@@ -417,10 +417,10 @@ drops the alternatives that reference it.
 
 ### Series descriptions
 
-The `series_*` rules are generated from upstream like every other rule.
-The native-histogram alternatives of `series_item` fall out on their
-own, because they reference `histogram_series_value`, which is still on
-`skip_rules`.
+The `series_*` rules are generated from upstream like every other rule,
+native-histogram descriptors (`{{schema:1 …}}`) included. Their values
+are `promql_model::histogram::FloatHistogram`, a port of upstream's
+`model/histogram`; `{{a}}+{{b}}x3` runs use its `Add` and `Sub`.
 
 The lexer side is a known divergence. Upstream lexes series
 descriptions with the *same* lexer under a `seriesDesc bool`
@@ -435,6 +435,8 @@ whose start conditions mirror upstream's state functions:
 | `INITIAL`  | `lexStatements`    |
 | `BRACES`   | `lexInsideBraces`  |
 | `SERIES`   | `lexValueSequence` |
+| `HIST`     | `lexHistogram`     |
+| `BUCKETS`  | `lexBuckets`       |
 
 Because lrlex requires rule names to be unique per file, tokens
 produced from more than one start condition are spelled differently in
@@ -453,12 +455,10 @@ limitation back into upstream's single-lexer-with-a-flag shape.
   forces the question: modal lexing is exactly what a regex/DFA lexer
   cannot express, and the workarounds it needs (a second file, token-id
   aliases) get more expensive every time upstream touches `lex.go`.
-- Port native-histogram descriptors (`{{schema:1 …}}`): the
-  `histogram_*` and `bucket_set*` rules, upstream's second lexer mode
-  (`histogramState` / `lexHistogram` / `lexBuckets`), and a native
-  histogram type in `ast.rs`. They are 228 of the 1015 distinct series
-  lines in upstream's `promqltest/testdata`, so this is a substantial
-  share of that corpus rather than an edge case.
+- `HIST` has no lookahead, so a descriptor key not followed by `:`
+  lexes and then fails in the grammar, rather than in the lexer with
+  upstream's "missing `:` for histogram descriptor". Series errors are
+  `Err(())` either way, so only the message differs.
 - Extend structural recognizers with per-release "known-quirks" entries
   (e.g. upstream-v3.5 reshuffled duration expression rules; recognizer
   knows to treat that transition specially). Only needed if we see the

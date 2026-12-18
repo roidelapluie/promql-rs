@@ -112,6 +112,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("IDENT_LABEL", "IDENT"),
         ("STALE", "IDENT"),
         ("LBRACE_AFTER_NAME", "LBRACE"),
+        // Inside `{{...}}` and its `[...]` bucket lists: upstream's
+        // `lexHistogram` and `lexBuckets`.
+        ("HIST_SPACE", "SPACE"),
+        ("HIST_SUB", "SUB"),
+        ("HIST_TIMES", "TIMES"),
+        ("HIST_NUMBER", "NUMBER"),
+        ("BUCKET_SPACE", "SPACE"),
+        ("BUCKET_SUB", "SUB"),
+        ("BUCKET_NUMBER", "NUMBER"),
     ] {
         let id = *series_tokens
             .get(token)

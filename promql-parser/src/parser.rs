@@ -307,10 +307,8 @@ impl Parser {
     /// `<value>+<step>x<count>` run yields `count + 1` points, the extra
     /// one being "time 0, which we ignore in tests".
     ///
-    /// Native-histogram descriptors (`{{schema:1 …}}`) are not supported
-    /// yet; those alternatives of `series_item` reference rules that are
-    /// still on the sidecar's skip list, so they are rejected as parse
-    /// errors.
+    /// Native-histogram descriptors (`{{schema:1 …}}`) yield points whose
+    /// `histogram` field is set.
     pub fn parse_series_desc(&self, input: &str) -> Result<SeriesDescription, ParseErrors> {
         match parse_generated(input, ParseMode::SeriesDescription, self.options)? {
             ParseResult::SeriesDescription(sd) => Ok(sd),

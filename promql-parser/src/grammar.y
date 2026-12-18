@@ -289,12 +289,59 @@ series_item -> Result<Vec<SequenceValue>, ()>:
   | series_value { Ok(vec![SequenceValue::value($1?)]) }
   | series_value 'TIMES' uint { Ok(actions::series_repeat($1?, 0.0, $3?)) }
   | series_value signed_number 'TIMES' uint { Ok(actions::series_repeat($1?, $2?, $4?)) }
+  | histogram_series_value { Ok(vec![actions::histogram_sequence_value($1?)]) }
+  | histogram_series_value 'TIMES' uint { Ok(actions::histogram_repeat($1?, $3?)) }
+  | histogram_series_value 'ADD' histogram_series_value 'TIMES' uint { actions::histograms_increase_series($1?, $3?, $5?) }
+  | histogram_series_value 'SUB' histogram_series_value 'TIMES' uint { actions::histograms_decrease_series($1?, $3?, $5?) }
   ;
 
 series_value -> Result<f64, ()>:
     'IDENT' { actions::stale_value($lexer, $1) }
   | number { $1 }
   | signed_number { $1 }
+  ;
+
+histogram_series_value -> Result<actions::HistogramValue, ()>:
+    'OPEN_HIST' histogram_desc_map 'SPACE' 'CLOSE_HIST' { actions::build_histogram_from_map($2?) }
+  | 'OPEN_HIST' histogram_desc_map 'CLOSE_HIST' { actions::build_histogram_from_map($2?) }
+  | 'OPEN_HIST' 'SPACE' 'CLOSE_HIST' { actions::build_histogram_from_map(actions::HistogramDesc::default()) }
+  | 'OPEN_HIST' 'CLOSE_HIST' { actions::build_histogram_from_map(actions::HistogramDesc::default()) }
+  ;
+
+histogram_desc_map -> Result<actions::HistogramDesc, ()>:
+    histogram_desc_map 'SPACE' histogram_desc_item { actions::merge_maps($1?, $3?) }
+  | histogram_desc_item { $1 }
+  ;
+
+histogram_desc_item -> Result<actions::HistogramDesc, ()>:
+    'SCHEMA_DESC' 'COLON' int { Ok(actions::HistogramDesc::item("schema", actions::DescValue::Int($3?))) }
+  | 'SUM_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc::item("sum", actions::DescValue::Float($3?))) }
+  | 'COUNT_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc::item("count", actions::DescValue::Float($3?))) }
+  | 'ZERO_BUCKET_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc::item("z_bucket", actions::DescValue::Float($3?))) }
+  | 'ZERO_BUCKET_WIDTH_DESC' 'COLON' number { Ok(actions::HistogramDesc::item("z_bucket_w", actions::DescValue::Float($3?))) }
+  | 'CUSTOM_VALUES_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc::item("custom_values", actions::DescValue::Floats($3?))) }
+  | 'BUCKETS_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc::item("buckets", actions::DescValue::Floats($3?))) }
+  | 'OFFSET_DESC' 'COLON' int { Ok(actions::HistogramDesc::item("offset", actions::DescValue::Int($3?))) }
+  | 'NEGATIVE_BUCKETS_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc::item("n_buckets", actions::DescValue::Floats($3?))) }
+  | 'NEGATIVE_OFFSET_DESC' 'COLON' int { Ok(actions::HistogramDesc::item("n_offset", actions::DescValue::Int($3?))) }
+  | 'COUNTER_RESET_HINT_DESC' 'COLON' counter_reset_hint { Ok(actions::HistogramDesc::item("counter_reset_hint", actions::DescValue::Hint($3?))) }
+  ;
+
+bucket_set -> Result<Vec<f64>, ()>:
+    'LBRACKET' bucket_set_list 'SPACE' 'RBRACKET' { $2 }
+  | 'LBRACKET' bucket_set_list 'RBRACKET' { $2 }
+  ;
+
+bucket_set_list -> Result<Vec<f64>, ()>:
+    bucket_set_list 'SPACE' signed_or_unsigned_number { { let mut v = $1?; v.push($3?); Ok(v) } }
+  | signed_or_unsigned_number { Ok(vec![$1?]) }
+  ;
+
+counter_reset_hint -> Result<CounterResetHint, ()>:
+    'UNKNOWN_COUNTER_RESET' { Ok(CounterResetHint::UnknownCounterReset) }
+  | 'COUNTER_RESET' { Ok(CounterResetHint::CounterReset) }
+  | 'NOT_COUNTER_RESET' { Ok(CounterResetHint::NotCounterReset) }
+  | 'GAUGE_TYPE' { Ok(CounterResetHint::GaugeType) }
   ;
 
 aggregate_op -> Result<ItemType, ()>:
@@ -389,6 +436,11 @@ uint -> Result<u64, ()>:
     'NUMBER' { actions::parse_uint($lexer, $1) }
   ;
 
+int -> Result<i64, ()>:
+    'SUB' uint { Ok(-($2? as i64)) }
+  | uint { Ok($1? as i64) }
+  ;
+
 string_literal -> Result<Expr, ()>:
     'STRING' { actions::string_literal(p, $lexer, $1.map_err(|_| ())?) }
   ;
@@ -442,5 +494,6 @@ paren_duration_expr -> Result<Expr, ()>:
 %%
 
 use crate::ast::{AtModifier, Expr, LabelMatcher, MatchOp, SequenceValue, SeriesDescription};
+use promql_model::histogram::CounterResetHint;
 use crate::token::ItemType;
 use crate::actions;

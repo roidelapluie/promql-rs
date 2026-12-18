@@ -8,6 +8,9 @@
 //! diff review against future upstream.
 
 use std::fmt;
+use std::sync::Arc;
+
+use promql_model::histogram::FloatHistogram;
 
 use crate::posrange::{Pos, PositionRange};
 use crate::token::ItemType;
@@ -177,28 +180,42 @@ fn is_go_print(r: char) -> bool {
 /// One point of a series description's value sequence. Mirrors
 /// upstream `parse.go`'s `SequenceValue`.
 ///
-/// Upstream also carries an optional `Histogram`; native-histogram
-/// descriptors (`{{schema:1 ...}}`) aren't ported yet, so this is
-/// float-only for now.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// `histogram` is set for a native-histogram descriptor
+/// (`{{schema:1 ...}}`); `value` is then unused. Shared, because a
+/// `{{...}}x<n>` run repeats one histogram, as upstream repeats one
+/// pointer.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SequenceValue {
     pub value: f64,
     pub omitted: bool,
+    pub histogram: Option<Arc<FloatHistogram>>,
+    /// Whether the descriptor spelled out `counter_reset_hint:...`, so a
+    /// test can tell "no hint given" from `counter_reset_hint:unknown`.
+    pub counter_reset_hint_set: bool,
 }
 
 impl SequenceValue {
     pub fn value(value: f64) -> Self {
         Self {
             value,
-            omitted: false,
+            ..Self::default()
         }
     }
 
     /// The `_` placeholder: a gap in the sequence.
     pub fn omitted() -> Self {
         Self {
-            value: 0.0,
             omitted: true,
+            ..Self::default()
+        }
+    }
+
+    /// A native-histogram point. Upstream: `newHistogramSequenceValue`.
+    pub fn histogram(histogram: Arc<FloatHistogram>, counter_reset_hint_set: bool) -> Self {
+        Self {
+            histogram: Some(histogram),
+            counter_reset_hint_set,
+            ..Self::default()
         }
     }
 }

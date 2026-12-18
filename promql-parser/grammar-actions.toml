@@ -15,6 +15,7 @@
 # Keep in sync with the imports referenced by action bodies below.
 epilogue = """
 use crate::ast::{AtModifier, Expr, LabelMatcher, MatchOp, SequenceValue, SeriesDescription};
+use promql_model::histogram::CounterResetHint;
 use crate::token::ItemType;
 use crate::actions;
 """
@@ -37,18 +38,10 @@ parse_param = "p: &crate::context::ParserCtx"
 emit_roots = ["start", "step_invariant_expr"]
 
 # Upstream rules to skip entirely, plus anything they pull in. We don't
-# port histogram descriptors, duration expressions (experimental) or
-# fill modifiers. Series descriptions ARE ported (float sequences
-# only); the histogram alts of `series_item` drop out automatically
-# because they reference skipped rules.
-skip_rules = [
-  "histogram_desc_map",
-  "histogram_desc_item",
-  "histogram_series_value",
-  "bucket_set",
-  "bucket_set_list",
-  "counter_reset_hint",
-]
+# port duration expressions (experimental) or fill modifiers. Series
+# descriptions are ported, native-histogram descriptors (`{{...}}`)
+# included.
+skip_rules = []
 
 # Upstream terminals no emitted alt may reference. grmtools handles
 # end-of-input implicitly, so upstream's explicit `EOF` token has no id
@@ -84,6 +77,12 @@ series_description = "Result<SeriesDescription, ()>"
 series_values = "Result<Vec<SequenceValue>, ()>"
 series_item = "Result<Vec<SequenceValue>, ()>"
 series_value = "Result<f64, ()>"
+histogram_series_value = "Result<actions::HistogramValue, ()>"
+histogram_desc_map = "Result<actions::HistogramDesc, ()>"
+histogram_desc_item = "Result<actions::HistogramDesc, ()>"
+bucket_set = "Result<Vec<f64>, ()>"
+bucket_set_list = "Result<Vec<f64>, ()>"
+counter_reset_hint = "Result<CounterResetHint, ()>"
 expr = "Result<Expr, ()>"
 aggregate_expr = "Result<Expr, ()>"
 aggregate_modifier = "Result<(bool, Vec<String>), ()>"
@@ -1036,9 +1035,8 @@ alt = "string_identifier"
 action = "actions::label_metric_name($span, $1?)"
 
 # ---------------------------------------------------------------
-# Series descriptions. Upstream's "Series descriptions" section;
-# float sequences only — the `{{...}}` native-histogram alts of
-# `series_item` reference skipped rules and are filtered out.
+# Series descriptions. Upstream's "Series descriptions" section,
+# native-histogram descriptors (`{{...}}`) included.
 # ---------------------------------------------------------------
 
 [[actions]]
@@ -1085,6 +1083,161 @@ action = "Ok(actions::series_repeat($1?, 0.0, $3?))"
 rule = "series_item"
 alt = "series_value signed_number TIMES uint"
 action = "Ok(actions::series_repeat($1?, $2?, $4?))"
+
+[[actions]]
+rule = "series_item"
+alt = "histogram_series_value"
+action = "Ok(vec![actions::histogram_sequence_value($1?)])"
+
+[[actions]]
+rule = "series_item"
+alt = "histogram_series_value TIMES uint"
+action = "Ok(actions::histogram_repeat($1?, $3?))"
+
+[[actions]]
+rule = "series_item"
+alt = "histogram_series_value ADD histogram_series_value TIMES uint"
+action = "actions::histograms_increase_series($1?, $3?, $5?)"
+
+[[actions]]
+rule = "series_item"
+alt = "histogram_series_value SUB histogram_series_value TIMES uint"
+action = "actions::histograms_decrease_series($1?, $3?, $5?)"
+
+[[actions]]
+rule = "histogram_series_value"
+alt = "OPEN_HIST histogram_desc_map SPACE CLOSE_HIST"
+action = "actions::build_histogram_from_map($2?)"
+
+[[actions]]
+rule = "histogram_series_value"
+alt = "OPEN_HIST histogram_desc_map CLOSE_HIST"
+action = "actions::build_histogram_from_map($2?)"
+
+[[actions]]
+rule = "histogram_series_value"
+alt = "OPEN_HIST SPACE CLOSE_HIST"
+action = "actions::build_histogram_from_map(actions::HistogramDesc::default())"
+
+[[actions]]
+rule = "histogram_series_value"
+alt = "OPEN_HIST CLOSE_HIST"
+action = "actions::build_histogram_from_map(actions::HistogramDesc::default())"
+
+[[actions]]
+rule = "histogram_desc_map"
+alt = "histogram_desc_map SPACE histogram_desc_item"
+action = "actions::merge_maps($1?, $3?)"
+
+[[actions]]
+rule = "histogram_desc_map"
+alt = "histogram_desc_item"
+action = "$1"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "SCHEMA_DESC COLON int"
+action = "Ok(actions::HistogramDesc::item(\"schema\", actions::DescValue::Int($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "SUM_DESC COLON signed_or_unsigned_number"
+action = "Ok(actions::HistogramDesc::item(\"sum\", actions::DescValue::Float($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "COUNT_DESC COLON signed_or_unsigned_number"
+action = "Ok(actions::HistogramDesc::item(\"count\", actions::DescValue::Float($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "ZERO_BUCKET_DESC COLON signed_or_unsigned_number"
+action = "Ok(actions::HistogramDesc::item(\"z_bucket\", actions::DescValue::Float($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "ZERO_BUCKET_WIDTH_DESC COLON number"
+action = "Ok(actions::HistogramDesc::item(\"z_bucket_w\", actions::DescValue::Float($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "CUSTOM_VALUES_DESC COLON bucket_set"
+action = "Ok(actions::HistogramDesc::item(\"custom_values\", actions::DescValue::Floats($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "BUCKETS_DESC COLON bucket_set"
+action = "Ok(actions::HistogramDesc::item(\"buckets\", actions::DescValue::Floats($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "OFFSET_DESC COLON int"
+action = "Ok(actions::HistogramDesc::item(\"offset\", actions::DescValue::Int($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "NEGATIVE_BUCKETS_DESC COLON bucket_set"
+action = "Ok(actions::HistogramDesc::item(\"n_buckets\", actions::DescValue::Floats($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "NEGATIVE_OFFSET_DESC COLON int"
+action = "Ok(actions::HistogramDesc::item(\"n_offset\", actions::DescValue::Int($3?)))"
+
+[[actions]]
+rule = "histogram_desc_item"
+alt = "COUNTER_RESET_HINT_DESC COLON counter_reset_hint"
+action = "Ok(actions::HistogramDesc::item(\"counter_reset_hint\", actions::DescValue::Hint($3?)))"
+
+[[actions]]
+rule = "bucket_set"
+alt = "LEFT_BRACKET bucket_set_list SPACE RIGHT_BRACKET"
+action = "$2"
+
+[[actions]]
+rule = "bucket_set"
+alt = "LEFT_BRACKET bucket_set_list RIGHT_BRACKET"
+action = "$2"
+
+[[actions]]
+rule = "bucket_set_list"
+alt = "bucket_set_list SPACE signed_or_unsigned_number"
+action = "{ let mut v = $1?; v.push($3?); Ok(v) }"
+
+[[actions]]
+rule = "bucket_set_list"
+alt = "signed_or_unsigned_number"
+action = "Ok(vec![$1?])"
+
+[[actions]]
+rule = "counter_reset_hint"
+alt = "UNKNOWN_COUNTER_RESET"
+action = "Ok(CounterResetHint::UnknownCounterReset)"
+
+[[actions]]
+rule = "counter_reset_hint"
+alt = "COUNTER_RESET"
+action = "Ok(CounterResetHint::CounterReset)"
+
+[[actions]]
+rule = "counter_reset_hint"
+alt = "NOT_COUNTER_RESET"
+action = "Ok(CounterResetHint::NotCounterReset)"
+
+[[actions]]
+rule = "counter_reset_hint"
+alt = "GAUGE_TYPE"
+action = "Ok(CounterResetHint::GaugeType)"
+
+[[actions]]
+rule = "int"
+alt = "SUB uint"
+action = "Ok(-($2? as i64))"
+
+[[actions]]
+rule = "int"
+alt = "uint"
+action = "Ok($1? as i64)"
 
 [[actions]]
 rule = "series_value"
