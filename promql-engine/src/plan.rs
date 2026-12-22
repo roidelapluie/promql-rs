@@ -1351,7 +1351,7 @@ impl Planner<'_> {
                     col(BLOCK_START),
                     col(BLOCK_END),
                 ],
-                input.histograms.then_some((binary::Op::Mul, -1.0)),
+                input.histograms.then(histogram_fn::negate),
             ))?
             .build()?;
         Ok(Planned {
@@ -1460,7 +1460,7 @@ impl Planner<'_> {
                     col(BLOCK_START),
                     col(BLOCK_END),
                 ],
-                input.histograms.then_some((op, value)),
+                input.histograms.then(|| histogram_fn::scale(op, value)),
             ))?
             .build()?;
         Ok(Planned {
@@ -2034,15 +2034,12 @@ fn with_histograms(
     columns
 }
 
-/// `columns` followed by the input's histograms, multiplied or divided by a
-/// scalar, where it has any.
+/// `columns` followed by the input's histograms, scaled, where it has any.
 fn scaled(
     mut columns: Vec<datafusion::logical_expr::Expr>,
-    by: Option<(binary::Op, f64)>,
+    histograms: Option<datafusion::logical_expr::Expr>,
 ) -> Vec<datafusion::logical_expr::Expr> {
-    if let Some((op, scalar)) = by {
-        columns.push(histogram_fn::scale(op, scalar).alias(HISTOGRAMS));
-    }
+    columns.extend(histograms.map(|scaled| scaled.alias(HISTOGRAMS)));
     columns
 }
 

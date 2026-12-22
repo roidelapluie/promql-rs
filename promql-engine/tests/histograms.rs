@@ -497,3 +497,37 @@ fn a_histogram_passes_through() {
         assert_answers(query, |_, p| Some(p.clone()));
     }
 }
+
+/// Upstream compacts after `*` and `/`, not after a sign, and the next
+/// operator can tell.
+#[test]
+fn scaling_drops_empty_buckets_and_a_sign_keeps_them() {
+    let line = "h {{schema:0 sum:1 count:2 buckets:[1 0 1]}}";
+    let source = MemorySeriesSource::from_descriptions(
+        &[promql_parser::parse_series_desc(line).unwrap()],
+        1.0,
+    );
+    for (query, buckets) in [
+        ("h * 1", vec![1.0, 1.0]),
+        ("h / 1", vec![1.0, 1.0]),
+        ("-h", vec![-1.0, -0.0, -1.0]),
+        ("(h * 0) * Inf", vec![]),
+        (
+            "(-h) * Inf",
+            vec![f64::NEG_INFINITY, f64::NAN, f64::NEG_INFINITY],
+        ),
+    ] {
+        let range = RangeQuery::new(0, 0, 1);
+        let batches = engine(8192).range_query(&source, query, &range).unwrap();
+        let got = series::decode(&batches).unwrap();
+        let (_, h) = &got[0].histograms()[0];
+        // The sign and payload of a computed NaN are the processor's.
+        let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        assert!(
+            h.positive_buckets.len() == buckets.len()
+                && h.positive_buckets.iter().zip(&buckets).all(same),
+            "{query}: {:?}",
+            h.positive_buckets
+        );
+    }
+}

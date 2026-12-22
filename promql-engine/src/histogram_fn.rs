@@ -57,6 +57,8 @@ use crate::series::{self, SAMPLES};
 pub const VALUE_NAME: &str = "promql_histogram_value";
 pub const BUCKETS_NAME: &str = "promql_buckets";
 pub const SCALE_NAME: &str = "promql_histogram_scale";
+/// The operator of [`negate`].
+const NEGATE: &str = "unary -";
 pub const PRESENCE_NAME: &str = "promql_presence";
 
 /// The label with the upper bound of a classic bucket.
@@ -296,9 +298,16 @@ fn values(histograms: &ArrayRef, bound: Bound) -> Result<ListArray> {
 }
 
 /// `promql_histogram_scale(histograms, '*', scalar)`: every histogram times or
-/// divided by a float.
+/// divided by a float, without the buckets that leaves empty.
 pub fn scale(op: binary::Op, scalar: f64) -> Expr {
     scale_udf().call(vec![col(HISTOGRAMS), lit(op.as_str()), lit(scalar)])
+}
+
+/// `promql_histogram_scale(histograms, 'unary -', -1)`. Unlike a
+/// multiplication by -1, upstream's unary minus keeps empty buckets, which a
+/// later `* Inf` turns into NaN.
+pub fn negate() -> Expr {
+    scale_udf().call(vec![col(HISTOGRAMS), lit(NEGATE), lit(-1.0)])
 }
 
 pub fn scale_udf() -> ScalarUDF {
@@ -340,10 +349,20 @@ impl ScalarUDFImpl for Scale {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let divide = match &args.args[1] {
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(op))) if op == "*" => false,
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(op))) if op == "/" => true,
-            _ => return plan_err!("{SCALE_NAME}: the operator must be '*' or '/'"),
+        let scale: fn(&mut FloatHistogram, f64) = match &args.args[1] {
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(op))) => match op.as_str() {
+                "*" => |h, by| {
+                    h.mul(by).compact(0);
+                },
+                "/" => |h, by| {
+                    h.div(by).compact(0);
+                },
+                NEGATE => |h, by| {
+                    h.mul(by);
+                },
+                _ => return plan_err!("{SCALE_NAME}: unknown operator {op:?}"),
+            },
+            _ => return plan_err!("{SCALE_NAME}: the operator must be a string literal"),
         };
         let ColumnarValue::Scalar(ScalarValue::Float64(Some(by))) = args.args[2] else {
             return plan_err!("{SCALE_NAME}: the scalar must be a Float64 literal");
@@ -354,10 +373,7 @@ impl ScalarUDFImpl for Scale {
         for row in 0..args.number_rows {
             for i in reader.row(row) {
                 let mut h = reader.get(i).map_err(external)?;
-                match divide {
-                    true => h.div(by),
-                    false => h.mul(by),
-                };
+                scale(&mut h, by);
                 out.push(reader.timestamps()[i], &h);
             }
             out.finish_row();
