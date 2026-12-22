@@ -227,6 +227,7 @@ impl Engine {
         ctx.register_udaf(histogram_fn::buckets_udaf());
         ctx.register_udf(matrix::udf());
         ctx.register_udaf(binary::udaf());
+        ctx.register_udaf(binary::histograms::udaf());
         ctx.register_udf(binary::unnested_udf());
         ctx.register_udf(sort::Natural::udf());
         ctx.register_udf(sort::Set::udf());

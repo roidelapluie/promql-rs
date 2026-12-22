@@ -71,6 +71,8 @@ use crate::aggregate::Grid;
 use crate::drop_name;
 use crate::series;
 
+pub(crate) mod histograms;
+
 pub const NAME: &str = "promql_binary";
 
 /// The column telling the aggregation which operand a row came from.
@@ -1137,7 +1139,16 @@ impl GroupState {
     /// Seeing that would take a second pass over every group. With a
     /// fill the step is not empty -- the fill is the missing side --
     /// so it is walked like any other.
-    fn pairs(&self, config: &BinaryConfig) -> Result<Vec<Bucket>> {
+    ///
+    /// `combine` is asked about every pair, the operands in the order the
+    /// query has them, and answers with what goes to the bucket in their
+    /// place. `None` is a pair that upstream's `doBinOp` leaves before it
+    /// counts as a match.
+    fn pairs(
+        &self,
+        config: &BinaryConfig,
+        mut combine: impl FnMut(f64, f64) -> Result<Option<(f64, f64)>>,
+    ) -> Result<Vec<Bucket>> {
         if config.op.is_set() {
             return Ok(self.sets(config));
         }
@@ -1179,12 +1190,18 @@ impl GroupState {
                         let one_is_lhs = config.matching.one_side() == LHS;
                         for step in 0..steps {
                             if many.counts[step] > 0 && one.counts[step] == 1 {
-                                timestamps.push(config.grid.timestamp(step));
                                 let (mv, ov) = (many.values[step], one.values[step]);
                                 let (l, r) = if one_is_lhs { (ov, mv) } else { (mv, ov) };
+                                let Some((l, r)) = combine(l, r)? else {
+                                    continue;
+                                };
+                                timestamps.push(config.grid.timestamp(step));
                                 lhs.push(l);
                                 rhs.push(r);
                             }
+                        }
+                        if timestamps.is_empty() {
+                            return Ok(Vec::new());
                         }
                         return Ok(vec![Bucket {
                             labels: config.result_labels(&many.labels, one_labels),
@@ -1205,6 +1222,10 @@ impl GroupState {
         let mut row0_buckets: Vec<usize> = vec![usize::MAX; self.many.len()];
         let one_to_one = config.matching.card == Card::OneToOne;
         let nothing: Vec<String> = vec![String::new(); config.schema.len()];
+        let mut pair = |many_value: f64, one_value: f64| match config.matching.one_side() {
+            LHS => combine(one_value, many_value),
+            _ => combine(many_value, one_value),
+        };
         // Reuse `todo` across steps instead of allocating a new `Vec` per step.
         let mut todo: Vec<(Option<usize>, f64, f64)> = Vec::with_capacity(self.many.len().max(1));
 
@@ -1230,7 +1251,9 @@ impl GroupState {
             if let Some(one_value) = one_here.then_some(one_step_val).or(fill_one) {
                 for many in 0..self.many.len() {
                     if self.many[many].counts[step] > 0 {
-                        todo.push((Some(many), self.many[many].values[step], one_value));
+                        if let Some((lhs, rhs)) = pair(self.many[many].values[step], one_value)? {
+                            todo.push((Some(many), lhs, rhs));
+                        }
                     }
                 }
             }
@@ -1239,7 +1262,9 @@ impl GroupState {
             // it (`promql/engine.go:3106-3124` at 83962c35).
             if todo.is_empty() && one_here {
                 if let Some(fill) = fill_many {
-                    todo.push((None, fill, one_step_val));
+                    if let Some((lhs, rhs)) = pair(fill, one_step_val)? {
+                        todo.push((None, lhs, rhs));
+                    }
                 }
             }
             if todo.is_empty() {
@@ -1264,7 +1289,7 @@ impl GroupState {
                 -1 => &nothing,
                 row => &self.one_pool[row as usize],
             };
-            for &(many, many_value, one_value) in &todo {
+            for &(many, lhs, rhs) in &todo {
                 let cached = match (many, one_row) {
                     (Some(m), 0) if row0_buckets[m] != usize::MAX => Some(row0_buckets[m]),
                     _ => by_pair.get(&(many, one_row)).copied(),
@@ -1316,10 +1341,6 @@ impl GroupState {
                 }
                 buckets[bucket].claimed = Some(step);
 
-                let (lhs, rhs) = match config.matching.one_side() {
-                    LHS => (one_value, many_value),
-                    _ => (many_value, one_value),
-                };
                 let bucket = &mut buckets[bucket];
                 bucket.timestamps.push(config.grid.timestamp(step));
                 bucket.lhs.push(lhs);
@@ -2010,7 +2031,7 @@ fn evaluate_groups(config: &BinaryConfig, groups: &[GroupState]) -> Result<ListA
     let mut total_buckets = 0usize;
     let mut total_samples = 0usize;
     for group in groups {
-        let buckets = group.pairs(config)?;
+        let buckets = group.pairs(config, |lhs, rhs| Ok(Some((lhs, rhs))))?;
         for b in &buckets {
             total_samples = total_samples
                 .checked_add(b.timestamps.len())
@@ -2117,9 +2138,29 @@ fn evaluate_groups(config: &BinaryConfig, groups: &[GroupState]) -> Result<ListA
         None,
     );
 
-    // Rebuilt through `series::labels_type` rather than from the
-    // input's own fields, so that the struct this hands back is the
-    // one `promql_labels` would have built for the same names.
+    let kept_labels: Vec<&[String]> = kept_buckets.iter().map(|b| b.labels.as_slice()).collect();
+    let pairs = StructArray::new(
+        pair_fields(schema),
+        vec![
+            Arc::new(labels_array(schema, &kept_labels)),
+            Arc::new(samples),
+        ],
+        None,
+    );
+    Ok(ListArray::new(
+        pair_item(schema),
+        OffsetBuffer::new(group_offsets.into()),
+        Arc::new(pairs),
+        None,
+    ))
+}
+
+/// The label sets of the output series as a labels column.
+///
+/// Rebuilt through `series::labels_type` rather than from the
+/// input's own fields, so that the struct this hands back is the
+/// one `promql_labels` would have built for the same names.
+fn labels_array(schema: &[String], kept: &[&[String]]) -> StructArray {
     let DataType::Struct(fields) = series::labels_type(schema) else {
         unreachable!("a labels type is a struct")
     };
@@ -2130,29 +2171,17 @@ fn evaluate_groups(config: &BinaryConfig, groups: &[GroupState]) -> Result<ListA
                 .iter()
                 .position(|name| name == field.name())
                 .expect("every field of the labels type is a column of the schema");
-            let mut builder = StringViewBuilder::with_capacity(kept_buckets.len());
-            for bucket in &kept_buckets {
-                builder.append_value(bucket.labels[index].as_str());
+            let mut builder = StringViewBuilder::with_capacity(kept.len());
+            for labels in kept {
+                builder.append_value(labels[index].as_str());
             }
             Arc::new(builder.finish()) as ArrayRef
         })
         .collect();
-    let labels = match fields.is_empty() {
-        true => StructArray::new_empty_fields(kept_buckets.len(), None),
+    match fields.is_empty() {
+        true => StructArray::new_empty_fields(kept.len(), None),
         false => StructArray::new(fields, columns, None),
-    };
-
-    let pairs = StructArray::new(
-        pair_fields(schema),
-        vec![Arc::new(labels), Arc::new(samples)],
-        None,
-    );
-    Ok(ListArray::new(
-        pair_item(schema),
-        OffsetBuffer::new(group_offsets.into()),
-        Arc::new(pairs),
-        None,
-    ))
+    }
 }
 
 /// Serialize the nine list-typed partial-state lanes of `groups` without

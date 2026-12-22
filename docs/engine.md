@@ -358,11 +358,9 @@ not a numerical expectation change.
 
 ## Non-goals
 
-Native histograms are read by selectors, the `histogram_*` functions, the range
-functions, `sum` and `avg`, and the operators that scale them, pass them on,
-test for their presence or drop them as Prometheus does. Every other operator
-refuses them, as its kernel branches on f64: `anchored` and `smoothed` selectors, a bare range selector, operators
-between two vectors, `topk`, `bottomk`, `quantile` and
-`count_values`. Series crossing partitions would
+Native histograms are read by selectors, range functions, the `histogram_*`
+functions, `sum`, `avg` and the binary operators; what upstream drops them from
+drops them here. `anchored` and `smoothed` selectors and bare range selectors
+refuse a selection that holds them. Series crossing partitions would
 require a distributed merge. This work adds neither aggregation fusion,
 cardinality tables nor runtime source validators.

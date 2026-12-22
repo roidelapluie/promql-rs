@@ -7,10 +7,10 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use promql_engine::{
-    series, Engine, EngineError, EngineOptions, ExecutionOptions, InstantResult,
-    MemorySeriesSource, RangeQuery, Series,
+    series, Engine, EngineOptions, ExecutionOptions, InstantResult, MemorySeriesSource, RangeQuery,
+    Series,
 };
-use promql_model::histogram::FloatHistogram;
+use promql_model::histogram::{CounterResetHint, FloatHistogram};
 use promql_parser::SeriesDescription;
 
 const INTERVAL_MS: i64 = 30_000;
@@ -155,15 +155,23 @@ fn ranges() -> Vec<RangeQuery> {
 }
 
 fn assert_answers(query: &str, pick: impl Fn(i64, &Point) -> Option<Point> + Copy) {
+    assert_answers_over(&ranges(), query, pick);
+}
+
+fn assert_answers_over(
+    ranges: &[RangeQuery],
+    query: &str,
+    pick: impl Fn(i64, &Point) -> Option<Point> + Copy,
+) {
     for batch_size in [1, 8192] {
         let engine = engine(batch_size);
         for (layout, source) in layouts() {
-            for range in ranges() {
-                let batches = engine.range_query(&source, query, &range).unwrap();
+            for range in ranges {
+                let batches = engine.range_query(&source, query, range).unwrap();
                 let got = series::coalesce(series::decode(&batches).unwrap()).unwrap();
                 assert_eq!(
                     answer(&got),
-                    lookback(&range, pick),
+                    lookback(range, pick),
                     "{query}, {layout}, batches of {batch_size}, {range:?}"
                 );
             }
@@ -230,8 +238,6 @@ fn a_selection_of_floats_carries_no_histograms_column() {
             assert!(batch.column_by_name("histograms").is_none(), "{query}");
         }
     }
-    let refused = engine.range_query(&source(), "x + x", &range);
-    assert!(matches!(refused, Err(EngineError::Unsupported(_))));
 }
 
 /// The column is for the histograms handed over, not for those the series
@@ -534,6 +540,144 @@ fn arithmetic_drops_empty_buckets_and_a_sign_keeps_them() {
             h.positive_buckets
         );
     }
+}
+
+/// `Some` of what `of` makes of a float or of a histogram.
+fn either(
+    p: &Point,
+    of_float: impl Fn(f64) -> Option<f64>,
+    of_histogram: impl Fn(&mut FloatHistogram) -> bool,
+) -> Option<Point> {
+    match p {
+        Point::Float(bits) => of_float(f64::from_bits(*bits)).map(|v| Point::Float(v.to_bits())),
+        Point::Histogram(h) => {
+            let mut h = h.clone();
+            of_histogram(&mut h).then_some(Point::Histogram(h))
+        }
+    }
+}
+
+/// The answers of upstream's `vectorElemBinop`, for pairs of every kind.
+#[test]
+fn vectors_combine_by_the_kinds_of_a_pair() {
+    // A lookback of each length, on the grid of the samples and off it.
+    let ranges = ranges();
+    let few = &[ranges[0], ranges[3]];
+    let two = "(count by (pod) (x) + 1)";
+    let doubled = |h: &mut FloatHistogram| {
+        h.mul(2.0).compact(0);
+        true
+    };
+    let halved = |h: &mut FloatHistogram| {
+        h.div(2.0).compact(0);
+        true
+    };
+    let nothing = |_: &mut FloatHistogram| false;
+    let itself = |_: &mut FloatHistogram| true;
+    // Two histograms.
+    assert_answers_over(few, "x + x", |_, p| {
+        either(
+            p,
+            |v| Some(v + v),
+            |h| {
+                let other = h.clone();
+                h.add(&other).unwrap();
+                h.compact(0);
+                true
+            },
+        )
+    });
+    assert_answers_over(few, "x - x", |_, p| {
+        either(
+            p,
+            |v| Some(v - v),
+            |h| {
+                let other = h.clone();
+                h.sub(&other).unwrap();
+                h.counter_reset_hint = CounterResetHint::GaugeType;
+                h.compact(0);
+                true
+            },
+        )
+    });
+    assert_answers_over(few, "x * x", |_, p| either(p, |v| Some(v * v), nothing));
+    assert_answers_over(few, "x < bool x", |_, p| either(p, |_| Some(0.0), nothing));
+    assert_answers_over(few, "x == x", |_, p| {
+        either(p, |v| (!v.is_nan()).then_some(v), itself)
+    });
+    assert_answers_over(few, "x != x", |_, p| {
+        either(p, |v| v.is_nan().then_some(v), nothing)
+    });
+    assert_answers_over(few, "x == bool x", |_, p| match p {
+        Point::Float(bits) if f64::from_bits(*bits).is_nan() => Some(Point::Float(0f64.to_bits())),
+        _ => Some(Point::Float(1f64.to_bits())),
+    });
+    // A histogram and a float, on either side, one to one and fanned out.
+    for matching in ["on (pod)", "on (pod) group_left ()"] {
+        assert_answers_over(few, &format!("x * {matching} {two}"), |_, p| {
+            either(p, |v| Some(v * 2.0), doubled)
+        });
+        assert_answers_over(few, &format!("x / {matching} {two}"), |_, p| {
+            either(p, |v| Some(v / 2.0), halved)
+        });
+        assert_answers_over(few, &format!("x + {matching} {two}"), |_, p| {
+            either(p, |v| Some(v + 2.0), nothing)
+        });
+    }
+    assert_answers_over(few, &format!("{two} * on (pod) x"), |_, p| {
+        either(p, |v| Some(v * 2.0), doubled)
+    });
+    assert_answers_over(few, &format!("{two} / on (pod) x"), |_, p| {
+        either(p, |v| Some(2.0 / v), nothing)
+    });
+    // No label to match on, so no group key.
+    assert_answers_over(few, "x * on () group_left () (count(x) * 0 + 2)", |_, p| {
+        either(p, |v| Some(v * 2.0), doubled)
+    });
+}
+
+/// These look for a sample of any kind, and hand back what they were given.
+#[test]
+fn set_operators_take_a_histogram_for_a_sample() {
+    let ranges = ranges();
+    let few = &[ranges[0], ranges[3]];
+    let float = |p: &Point| matches!(p, Point::Float(_));
+    assert_answers_over(few, "x and x", |_, p| Some(p.clone()));
+    assert_answers_over(few, "abs(x) and x", |_, p| Some(p.clone()).filter(float));
+    assert_answers_over(few, "x and on (pod) histogram_count(x)", |_, p| {
+        Some(p.clone()).filter(|p| !float(p))
+    });
+    assert_answers_over(few, "x unless on (pod) histogram_count(x)", |_, p| {
+        Some(p.clone()).filter(float)
+    });
+    assert_answers_over(
+        few,
+        "histogram_count(x) or on (pod) x * 1",
+        |_, p| match p {
+            Point::Histogram(h) => Some(Point::Float(h.count.to_bits())),
+            p => Some(p.clone()),
+        },
+    );
+    assert_answers_over(few, "x or on (pod) histogram_count(x)", |_, p| {
+        Some(p.clone())
+    });
+}
+
+/// A pair without an answer is no match for upstream, so a fill still stands
+/// in. Checked against Prometheus 3.14.
+#[test]
+fn a_pair_without_an_answer_leaves_room_for_the_fill() {
+    let options = EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all());
+    let engine = Engine::blocking_with_options(options).unwrap();
+    let range = RangeQuery::new(0, 600_000, 30_000);
+    let query = "x + on (pod) fill_left (5) count by (pod) (x)";
+    let batches = engine.range_query(&source(), query, &range).unwrap();
+    let got = series::coalesce(series::decode(&batches).unwrap()).unwrap();
+    let want = lookback(&range, |_, p| match p {
+        Point::Float(_) => float(p, |v| v + 1.0),
+        Point::Histogram(_) => Some(Point::Float(6f64.to_bits())),
+    });
+    assert_eq!(answer(&got), want);
 }
 
 /// Of the samples a group has at a step: the sum, or nothing if they are of

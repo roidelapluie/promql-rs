@@ -245,7 +245,7 @@ async fn plan_grid(
                 reads: Some(Reads::default()),
                 ..Above::default()
             };
-            planner.any_expr(expr, above).await?
+            planner.expr(expr, above).await?
         }
     };
     planner.cleanup(planned)
@@ -599,27 +599,11 @@ impl Planner<'_> {
         Ok(LogicalPlanBuilder::scan(name, provider_as_source(Arc::new(table)), None)?.build()?)
     }
 
-    /// Plan an operator's operand. An operator projects the columns it
-    /// computes, so one that does not know `histograms` would lose the
-    /// histogram samples without a word: it plans its operand here, and is
-    /// refused one that carries them.
-    fn expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
-        Box::pin(async move {
-            let planned = self.any_expr(expr, above).await?;
-            if planned.histograms {
-                return Err(EngineError::Unsupported(
-                    "an operator over native histograms".into(),
-                ));
-            }
-            Ok(planned)
-        })
-    }
-
     /// Plan an operand whose histogram samples upstream skips: the operator
     /// answers for the floats as if they were not there.
     fn floats<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
         Box::pin(async move {
-            let input = self.any_expr(expr, above).await?;
+            let input = self.expr(expr, above).await?;
             self.with_samples(input, col(SAMPLES))
         })
     }
@@ -628,7 +612,7 @@ impl Planner<'_> {
     /// sample, of either kind.
     fn presence<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
         Box::pin(async move {
-            let input = self.any_expr(expr, above).await?;
+            let input = self.expr(expr, above).await?;
             self.with_samples(input, histogram_fn::presence())
         })
     }
@@ -661,13 +645,16 @@ impl Planner<'_> {
         })
     }
 
-    /// Plan one node, which may answer with histograms. `above` is what the
+    /// Plan one node, which may answer with histograms. An operator that does
+    /// not know them would lose them without a word, so it goes through
+    /// [`Planner::floats`] or [`Planner::presence`] unless it reads
+    /// [`Planned::histograms`]. `above` is what the
     /// store will be told sits over the selector this subtree bottoms out in.
-    fn any_expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
+    fn expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
         Box::pin(async move {
             match expr {
                 Expr::VectorSelector(vs) => self.selector(vs, above, selector::Pick::Value).await,
-                Expr::Paren(p) => self.any_expr(&p.expr, above).await,
+                Expr::Paren(p) => self.expr(&p.expr, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
                 Expr::Binary(b) => self.binary(expr, b, above.reads).await,
@@ -1101,7 +1088,7 @@ impl Planner<'_> {
             func: Some(func.as_str()),
             ..above
         };
-        let input = self.any_expr(vector, above).await?;
+        let input = self.expr(vector, above).await?;
         let (labels_expr, label_names, marked) =
             drop_name::mark(&input.label_names, self.reads(above.reads));
         let stage = self.stage(func.as_str());
@@ -1142,7 +1129,7 @@ impl Planner<'_> {
         // Neither the `by` above, which does not name `le`, nor what it reads
         // of the metadata, which is part of the histogram's identity here.
         let input = self
-            .any_expr(
+            .expr(
                 vector,
                 Above {
                     func: Some(func.as_str()),
@@ -1226,7 +1213,7 @@ impl Planner<'_> {
         // No `by` reaches the store: the call can create the label a `by`
         // names, and the store would group by a label the series lack.
         let input = self
-            .any_expr(
+            .expr(
                 &call.args[0],
                 Above {
                     func: Some(name),
@@ -1327,9 +1314,9 @@ impl Planner<'_> {
             });
         }
         match u.op {
-            ItemType::Add => self.any_expr(&u.expr, above).await,
+            ItemType::Add => self.expr(&u.expr, above).await,
             ItemType::Sub => {
-                let input = self.any_expr(&u.expr, above).await?;
+                let input = self.expr(&u.expr, above).await?;
                 self.negate(input, above.reads)
             }
             op => Err(EngineError::Unsupported(format!("the unary {op} operator"))),
@@ -1422,7 +1409,7 @@ impl Planner<'_> {
         // and upstream leaves the histogram out.
         let scales = op == binary::Op::Mul || op == binary::Op::Div && !swap;
         let input = match scales {
-            true => self.any_expr(vector, above).await?,
+            true => self.expr(vector, above).await?,
             false => self.floats(vector, above).await?,
         };
         // Rebuilt even when every label survives. Passing `col(LABELS)`
@@ -1514,6 +1501,9 @@ impl Planner<'_> {
         };
         let lhs = self.expr(&b.lhs, side(lhs_reads)).await?;
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
+        let with_histograms = lhs.histograms || rhs.histograms;
+        let histograms =
+            binary::histograms::answers(op, return_bool, lhs.histograms, rhs.histograms);
         // The `on` labels join the schema even where neither side
         // carries them: a label both sides lack is the empty string on
         // both, which is a match, and the grouping needs a column to
@@ -1556,26 +1546,39 @@ impl Planner<'_> {
                 .collect(),
         };
 
-        let left = self.operand(lhs, &names, false)?;
-        let right = self.operand(rhs, &names, true)?;
+        let left = self.operand(lhs, &names, false, with_histograms)?;
+        let right = self.operand(rhs, &names, true, with_histograms)?;
+        let call = binary::call(
+            col(SAMPLES),
+            col(binary::SIDE),
+            col(LABELS),
+            op,
+            return_bool,
+            &matching,
+            self.query.start_ms,
+            self.query.end_ms,
+            self.query.step_ms,
+            self.delayed_name_removal,
+        );
+        let call = match with_histograms {
+            true => binary::histograms::call(call),
+            false => call,
+        };
+        let unnested = |column: &str| {
+            binary::unnested_udf()
+                .call(vec![col(pair_column(column))])
+                .alias(column)
+        };
+        let mut columns = whole_grid(
+            unnested(binary::PAIR_LABELS),
+            unnested(binary::PAIR_SAMPLES),
+        );
+        if histograms {
+            columns.push(unnested(HISTOGRAMS));
+        }
         let plan = LogicalPlanBuilder::from(left)
             .union(right)?
-            .aggregate(
-                labels::group_exprs(&keys),
-                vec![binary::call(
-                    col(SAMPLES),
-                    col(binary::SIDE),
-                    col(LABELS),
-                    op,
-                    return_bool,
-                    &matching,
-                    self.query.start_ms,
-                    self.query.end_ms,
-                    self.query.step_ms,
-                    self.delayed_name_removal,
-                )
-                .alias(PAIRS)],
-            )?
+            .aggregate(labels::group_exprs(&keys), vec![call.alias(PAIRS)])?
             // Twice: the first turns the list into one row per output
             // series, the second opens the struct that row holds into
             // its own columns. Reaching into it with `get_field`
@@ -1583,21 +1586,14 @@ impl Planner<'_> {
             // under the `Unnest`, where the column is still a list.
             .unnest_column(Column::new_unqualified(PAIRS))?
             .unnest_column(Column::new_unqualified(PAIRS))?
-            .project(whole_grid(
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_LABELS))])
-                    .alias(LABELS),
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_SAMPLES))])
-                    .alias(SAMPLES),
-            ))?
+            .project(columns)?
             .build()?;
         // The aggregation builds the result labels itself, in the
         // schema both sides were widened to; which of them a given
         // query leaves empty everywhere is upstream's `resultMetric`
         // to decide, not the planner's.
         Ok(Planned {
-            histograms: false,
+            histograms,
             plan,
             label_names: names,
             marked,
@@ -1611,15 +1607,24 @@ impl Planner<'_> {
         operand: Planned,
         names: &[String],
         is_rhs: bool,
+        histograms: bool,
     ) -> Result<LogicalPlan, EngineError> {
         let stage = self.stage(BINARY_STAGE);
+        let mut columns = vec![
+            labels::widen(&operand.label_names, names, operand.marked).alias(LABELS),
+            col(SAMPLES),
+            lit(is_rhs).alias(binary::SIDE),
+        ];
+        match (histograms, operand.histograms) {
+            (true, true) => columns.push(col(HISTOGRAMS)),
+            (true, false) => {
+                columns.push(binary::histograms::no_histograms().alias(HISTOGRAMS));
+            }
+            (false, _) => {}
+        }
         Ok(LogicalPlanBuilder::from(operand.plan)
             .alias(stage)?
-            .project(vec![
-                labels::widen(&operand.label_names, names, operand.marked).alias(LABELS),
-                col(SAMPLES),
-                lit(is_rhs).alias(binary::SIDE),
-            ])?
+            .project(columns)?
             .build()?)
     }
 
@@ -1681,7 +1686,7 @@ impl Planner<'_> {
         let input = match func {
             sort::Func::Sort | sort::Func::SortDesc => self.floats(vector, above).await?,
             sort::Func::SortByLabel | sort::Func::SortByLabelDesc => {
-                self.any_expr(vector, above).await?
+                self.expr(vector, above).await?
             }
         };
         // Only the root sort orders the result (`result_is_sorted`); a nested
@@ -1956,7 +1961,7 @@ impl Planner<'_> {
         let input = match op {
             Op::Count | Op::Group => self.presence(&agg.expr, above).await?,
             Op::Min | Op::Max | Op::Stddev | Op::Stdvar => self.floats(&agg.expr, above).await?,
-            Op::Sum | Op::Avg => self.any_expr(&agg.expr, above).await?,
+            Op::Sum | Op::Avg => self.expr(&agg.expr, above).await?,
         };
 
         let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
@@ -2328,9 +2333,7 @@ mod tests {
             "changes(x[5m] anchored)",
             "x smoothed",
             "sum(x smoothed)",
-            "x + (x)",
-            "x and x",
-            "x + sum(rate(x[5m]))",
+            "x + (x smoothed)",
         ] {
             let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
                 .parse_expr(query)

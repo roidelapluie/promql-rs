@@ -424,6 +424,21 @@ impl<'a> HistogramsReader<'a> {
         self.sums
     }
 
+    /// What the whole column holds.
+    pub(crate) fn entries(&self) -> Entries {
+        let len = |lists: &ArrayRef| lists.as_list::<i32>().values().len();
+        let sides = [6, 7].map(|field| self.histograms.column(field).as_struct());
+        let [positive, negative] = sides;
+        Entries {
+            samples: self.ts.len(),
+            positive_spans: len(positive.column(0)),
+            negative_spans: len(negative.column(0)),
+            positive_buckets: len(positive.column(1)),
+            negative_buckets: len(negative.column(1)),
+            custom_values: len(self.histograms.column(8)),
+        }
+    }
+
     /// Decode sample `i` of the column.
     pub(crate) fn get(&self, i: usize) -> Result<FloatHistogram, SeriesError> {
         let h = self.histograms;
