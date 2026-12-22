@@ -268,6 +268,7 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
         push_cursor: PushCursor::default(),
         input_bytes: 0,
         block: None,
+        payloads: Payloads::default(),
         current: None,
         output: None,
         output_ready: false,
@@ -1831,27 +1832,26 @@ async fn empty_input_has_no_output_and_all_grids_share_execution() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
-/// The histograms held for the open series are charged: a pool that cannot
-/// hold them fails the query, and everything is given back.
-#[tokio::test]
-async fn histograms_of_the_open_series_are_charged() {
-    const SAMPLES_HELD: i64 = 200;
-    const BUCKETS: usize = 1_000;
-    let histogram = FloatHistogram {
+const HISTOGRAM_BUCKETS: usize = 1_000;
+
+fn wide_histogram() -> FloatHistogram {
+    FloatHistogram {
         positive_spans: vec![promql_model::histogram::Span {
             offset: 0,
-            length: BUCKETS as u32,
+            length: HISTOGRAM_BUCKETS as u32,
         }],
-        positive_buckets: vec![1.; BUCKETS],
+        positive_buckets: vec![1.; HISTOGRAM_BUCKETS],
         ..FloatHistogram::default()
-    };
-    let held = SAMPLES_HELD as usize * BUCKETS * 8;
-    // A sample a chunk, one chunk a batch: the input is small, and only the
-    // last sample is picked, so what grows is what the series holds.
+    }
+}
+
+/// A series of `n` wide histograms, a millisecond apart, a sample a chunk
+/// and a chunk a batch.
+fn wide_histograms(n: i64) -> Raw {
     let chunk = |t: i64| {
         let row = crate::Series::new(&[("pod", "a")], vec![], vec![])
             .unwrap()
-            .with_histograms(vec![(t, histogram.clone())])
+            .with_histograms(vec![(t, wide_histogram())])
             .unwrap();
         let batch = series::encode(&["pod".into()], &[row], block(0, 1_000)).unwrap();
         let mut fields = batch.schema().fields().to_vec();
@@ -1860,28 +1860,69 @@ async fn histograms_of_the_open_series_are_charged() {
         columns.push(Arc::new(UInt64Array::from(vec![1])));
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
     };
-    let chunks: Vec<_> = (0..SAMPLES_HELD).map(chunk).collect();
-    let source = Raw(chunks);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(500, 500, 1)).await;
-    for (limit, fits) in [(held / 2, false), (held * 2, true)] {
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-        let exec = lower(&physical);
-        let result = exec.execute(0, ctx.task_ctx()).unwrap();
-        let result: Result<Vec<_>> = futures::TryStreamExt::try_collect(result).await;
-        match result {
-            Ok(batches) => {
-                assert!(fits, "held {held} bytes under a limit of {limit}");
-                assert_eq!(batches[0].num_rows(), 1);
-            }
-            Err(e) => {
-                assert!(!fits, "{e}");
-                assert!(e.to_string().contains("Resources exhausted"), "{e}");
-            }
-        }
-        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    Raw((0..n).map(chunk).collect())
+}
+
+async fn run_within(source: &Raw, range: &RangeQuery, limit: usize) -> Result<Vec<RecordBatch>> {
+    let physical = plan(source, "{pod=~\".*\"}", range).await;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)))
+        .build_arc()
+        .unwrap();
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+    let stream = lower(&physical).execute(0, ctx.task_ctx()).unwrap();
+    let result = futures::TryStreamExt::try_collect(stream).await;
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    result
+}
+
+/// A lookup holds the histogram it may answer with, not every one it passes,
+/// whether the grid has one step or several.
+#[tokio::test]
+async fn histograms_the_selector_passes_are_let_go() {
+    const SAMPLES_READ: i64 = 200;
+    let source = wide_histograms(SAMPLES_READ);
+    let one = HISTOGRAM_BUCKETS * 8;
+    for range in [
+        RangeQuery::new(500, 500, 1),
+        RangeQuery::new(500, 502, 1),
+        RangeQuery::new(100, 500, 200),
+    ] {
+        // Room for a dozen of the 200: the input batch, what is held, and
+        // the output with its growth.
+        let batches = run_within(&source, &range, 24 * one).await.unwrap();
+        assert_eq!(batches.len(), 1, "{range:?}");
     }
+}
+
+/// Histograms that are answers are charged: a pool that cannot hold them
+/// fails the query, and everything is given back.
+#[tokio::test]
+async fn histograms_the_selector_picks_are_charged() {
+    const SAMPLES_PICKED: i64 = 200;
+    let source = wide_histograms(SAMPLES_PICKED);
+    let range = RangeQuery::new(0, SAMPLES_PICKED - 1, 1);
+    let held = SAMPLES_PICKED as usize * HISTOGRAM_BUCKETS * 8;
+    let error = run_within(&source, &range, held / 2).await.unwrap_err();
+    assert!(error.to_string().contains("Resources exhausted"), "{error}");
+    run_within(&source, &range, held * 8).await.unwrap();
+}
+
+/// A batch closes before the row that would take it past the limit.
+#[tokio::test]
+async fn histogram_output_is_cut_before_the_limit() {
+    // One histogram picked at every step: little is held, much is emitted.
+    let steps = (BATCH_HISTOGRAM_BYTES * 2 / 5 / (HISTOGRAM_BUCKETS * 8)) as i64;
+    let mut rows = Vec::new();
+    for (id, chunk) in wide_histograms(4).0.into_iter().enumerate() {
+        let mut columns = chunk.columns().to_vec();
+        columns[2] = Arc::new(TimestampMillisecondArray::from(vec![0]));
+        columns[3] = Arc::new(TimestampMillisecondArray::from(vec![i64::from(i32::MAX)]));
+        *columns.last_mut().unwrap() = Arc::new(UInt64Array::from(vec![id as u64]));
+        rows.push(RecordBatch::try_new(chunk.schema(), columns).unwrap());
+    }
+    let range = RangeQuery::new(1_000, 1_000 + steps - 1, 1);
+    let batches = run_within(&Raw(rows), &range, 1 << 30).await.unwrap();
+    let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(rows, [2, 2]);
 }

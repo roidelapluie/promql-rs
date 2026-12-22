@@ -32,6 +32,7 @@
 //! over a selection that carries it fails rather than answering from the
 //! floats alone.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -295,6 +296,17 @@ impl HistogramsBuilder {
         self.offsets.push(list_end(self.ts.len()));
     }
 
+    pub(crate) fn entries(&self) -> Entries {
+        Entries {
+            samples: self.ts.len(),
+            positive_spans: self.positive.spans.starts.len(),
+            negative_spans: self.negative.spans.starts.len(),
+            positive_buckets: self.positive.bucket_counts.values.len(),
+            negative_buckets: self.negative.bucket_counts.values.len(),
+            custom_values: self.custom_values.values.len(),
+        }
+    }
+
     /// What the buffers own.
     pub(crate) fn size(&self) -> usize {
         let f64s = [
@@ -361,61 +373,159 @@ impl HistogramsBuilder {
     }
 }
 
+/// The samples of a [`HISTOGRAMS`] column, read one at a time: buckets are
+/// copied only for the sample asked for.
+pub(crate) struct HistogramsReader<'a> {
+    offsets: &'a [i32],
+    ts: &'a [i64],
+    histograms: &'a StructArray,
+    sums: &'a [f64],
+}
+
+impl<'a> HistogramsReader<'a> {
+    pub(crate) fn try_new(column: &'a ArrayRef) -> Result<Self, SeriesError> {
+        if column.data_type() != &histograms_type() {
+            return Err(SeriesError::Invalid(format!(
+                "`{HISTOGRAMS}` is {}, expected {}",
+                column.data_type(),
+                histograms_type()
+            )));
+        }
+        let lists = column.as_list::<i32>();
+        let samples = lists.values().as_struct();
+        let histograms = samples.column(1).as_struct();
+        Ok(Self {
+            offsets: lists.value_offsets(),
+            ts: samples
+                .column(0)
+                .as_primitive::<TimestampMillisecondType>()
+                .values(),
+            histograms,
+            sums: histograms.column(5).as_primitive::<Float64Type>().values(),
+        })
+    }
+
+    /// Where the samples of `row` are in the column.
+    pub(crate) fn row(&self, row: usize) -> Range<usize> {
+        self.offsets[row] as usize..self.offsets[row + 1] as usize
+    }
+
+    pub(crate) fn timestamps(&self) -> &'a [i64] {
+        self.ts
+    }
+
+    /// Sums, which also hold the stale marker.
+    pub(crate) fn sums(&self) -> &'a [f64] {
+        self.sums
+    }
+
+    /// Decode sample `i` of the column.
+    pub(crate) fn get(&self, i: usize) -> Result<FloatHistogram, SeriesError> {
+        let h = self.histograms;
+        let f64_at = |field: usize| h.column(field).as_primitive::<Float64Type>().value(i);
+        let floats_at = |lists: &ArrayRef| {
+            lists
+                .as_list::<i32>()
+                .value(i)
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        };
+        let spans_at = |lists: &ArrayRef| {
+            let spans = lists.as_list::<i32>().value(i);
+            let spans = spans.as_struct();
+            let offsets = spans.column(0).as_primitive::<Int32Type>().values();
+            let lengths = spans.column(1).as_primitive::<UInt32Type>().values();
+            offsets
+                .iter()
+                .zip(lengths)
+                .map(|(&offset, &length)| Span { offset, length })
+                .collect()
+        };
+        let (positive, negative) = (h.column(6).as_struct(), h.column(7).as_struct());
+        Ok(FloatHistogram {
+            counter_reset_hint: hint_from_u8(h.column(0).as_primitive::<UInt8Type>().value(i))?,
+            schema: h.column(1).as_primitive::<Int32Type>().value(i),
+            zero_threshold: f64_at(2),
+            zero_count: f64_at(3),
+            count: f64_at(4),
+            sum: self.sums[i],
+            positive_spans: spans_at(positive.column(0)),
+            negative_spans: spans_at(negative.column(0)),
+            positive_buckets: floats_at(positive.column(1)),
+            negative_buckets: floats_at(negative.column(1)),
+            custom_values: floats_at(h.column(8)).into(),
+        })
+    }
+}
+
 /// The samples of one row of a [`HISTOGRAMS`] column, in order.
 pub fn histograms_at(
     column: &ArrayRef,
     row: usize,
 ) -> Result<Vec<(i64, FloatHistogram)>, SeriesError> {
-    if column.data_type() != &histograms_type() {
-        return Err(SeriesError::Invalid(format!(
-            "`{HISTOGRAMS}` is {}, expected {}",
-            column.data_type(),
-            histograms_type()
-        )));
-    }
-    let samples = column.as_list::<i32>().value(row);
-    let samples = samples.as_struct();
-    let ts = samples.column(0).as_primitive::<TimestampMillisecondType>();
-    let h = samples.column(1).as_struct();
-    let f64_at = |field: usize, i: usize| h.column(field).as_primitive::<Float64Type>().value(i);
-    let floats_at = |lists: &ArrayRef, i: usize| {
-        lists
-            .as_list::<i32>()
-            .value(i)
-            .as_primitive::<Float64Type>()
-            .values()
-            .to_vec()
-    };
-    let spans_at = |lists: &ArrayRef, i: usize| {
-        let spans = lists.as_list::<i32>().value(i);
-        let spans = spans.as_struct();
-        let offsets = spans.column(0).as_primitive::<Int32Type>().values();
-        let lengths = spans.column(1).as_primitive::<UInt32Type>().values();
-        offsets
-            .iter()
-            .zip(lengths)
-            .map(|(&offset, &length)| Span { offset, length })
-            .collect()
-    };
-    let (positive, negative) = (h.column(6).as_struct(), h.column(7).as_struct());
-    (0..samples.len())
-        .map(|i| {
-            let histogram = FloatHistogram {
-                counter_reset_hint: hint_from_u8(h.column(0).as_primitive::<UInt8Type>().value(i))?,
-                schema: h.column(1).as_primitive::<Int32Type>().value(i),
-                zero_threshold: f64_at(2, i),
-                zero_count: f64_at(3, i),
-                count: f64_at(4, i),
-                sum: f64_at(5, i),
-                positive_spans: spans_at(positive.column(0), i),
-                negative_spans: spans_at(negative.column(0), i),
-                positive_buckets: floats_at(positive.column(1), i),
-                negative_buckets: floats_at(negative.column(1), i),
-                custom_values: floats_at(h.column(8), i).into(),
-            };
-            Ok((ts.value(i), histogram))
-        })
+    let reader = HistogramsReader::try_new(column)?;
+    reader
+        .row(row)
+        .map(|i| Ok((reader.ts[i], reader.get(i)?)))
         .collect()
+}
+
+/// How many entries samples add to each child list of a [`HISTOGRAMS`]
+/// column, which Arrow addresses with `i32` offsets.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Entries {
+    samples: usize,
+    positive_spans: usize,
+    negative_spans: usize,
+    positive_buckets: usize,
+    negative_buckets: usize,
+    custom_values: usize,
+}
+
+impl Entries {
+    pub(crate) fn add(&mut self, h: &FloatHistogram) {
+        self.samples += 1;
+        self.positive_spans += h.positive_spans.len();
+        self.negative_spans += h.negative_spans.len();
+        self.positive_buckets += h.positive_buckets.len();
+        self.negative_buckets += h.negative_buckets.len();
+        self.custom_values += h.custom_values.len();
+    }
+
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            samples: self.samples + other.samples,
+            positive_spans: self.positive_spans + other.positive_spans,
+            negative_spans: self.negative_spans + other.negative_spans,
+            positive_buckets: self.positive_buckets + other.positive_buckets,
+            negative_buckets: self.negative_buckets + other.negative_buckets,
+            custom_values: self.custom_values + other.custom_values,
+        }
+    }
+
+    /// Whether one column can hold them.
+    pub(crate) fn addressable(&self) -> bool {
+        [
+            self.samples,
+            self.positive_spans,
+            self.negative_spans,
+            self.positive_buckets,
+            self.negative_buckets,
+            self.custom_values,
+        ]
+        .iter()
+        .all(|n| *n <= i32::MAX as usize)
+    }
+
+    /// Bytes of data, without what a growing buffer reserves.
+    pub(crate) fn bytes(&self) -> usize {
+        // Per sample: a timestamp, five floats, a schema, a hint and the
+        // offsets of five lists.
+        self.samples * (8 + 5 * 8 + 4 + 1 + 5 * 4)
+            + (self.positive_spans + self.negative_spans) * std::mem::size_of::<Span>()
+            + (self.positive_buckets + self.negative_buckets + self.custom_values) * 8
+    }
 }
 
 /// The heap a histogram owns, custom bounds included whoever shares them.
@@ -428,6 +538,18 @@ pub(crate) fn heap_size(h: &FloatHistogram) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_list_past_i32_is_not_addressable() {
+        let mut half = Entries::default();
+        half.add(&FloatHistogram {
+            positive_buckets: vec![0.0; 4],
+            ..FloatHistogram::default()
+        });
+        half.positive_buckets = i32::MAX as usize / 2 + 1;
+        assert!(half.addressable());
+        assert!(!half.plus(half).addressable());
+    }
     use crate::selector::{is_stale, STALE_NAN_BITS};
 
     fn exponential() -> FloatHistogram {

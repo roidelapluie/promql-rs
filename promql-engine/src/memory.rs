@@ -293,7 +293,6 @@ impl SeriesSource for MemorySeriesSource {
         let raw = add_ids(&self.batch, self.ids)?;
         let selected = filter_record_batch(&raw, &mask)?;
         let selected = drop_unused_labels(&selected).map_err(external)?;
-        let selected = drop_unused_histograms(selected)?;
 
         // Obligation 2, blocks: by default one over the whole window-end
         // domain, `[start_ms + window_ms, end_ms]`, its end exclusive.
@@ -310,6 +309,9 @@ impl SeriesSource for MemorySeriesSource {
             }
         }
         .map_err(external)?;
+        // After clipping: a histogram outside the time range is not handed
+        // over, and declaring it would refuse a query over floats alone.
+        let (selected, blocks) = drop_unused_histograms(selected, blocks)?;
 
         // Partition full label sets before chunking so a series' repeated
         // reach-back in later blocks lands in the same partition. Chunking
@@ -338,18 +340,30 @@ impl SeriesSource for MemorySeriesSource {
     }
 }
 
-/// Without the `histograms` column if no selected series holds one: a
+/// Everything without the `histograms` column if no block holds one: a
 /// selection declares the column only for histograms it hands over.
-fn drop_unused_histograms(batch: RecordBatch) -> Result<RecordBatch> {
-    let Ok(index) = batch.schema().index_of(HISTOGRAMS) else {
-        return Ok(batch);
+fn drop_unused_histograms(
+    selected: RecordBatch,
+    blocks: Vec<RecordBatch>,
+) -> Result<(RecordBatch, Vec<RecordBatch>)> {
+    let Ok(index) = selected.schema().index_of(HISTOGRAMS) else {
+        return Ok((selected, blocks));
     };
-    let histograms = batch.column(index).as_list::<i32>();
-    if (0..batch.num_rows()).any(|row| histograms.value_length(row) > 0) {
-        return Ok(batch);
+    let used = blocks.iter().any(|block| {
+        let histograms = block.column(index).as_list::<i32>();
+        (0..block.num_rows()).any(|row| histograms.value_length(row) > 0)
+    });
+    if used {
+        return Ok((selected, blocks));
     }
-    let rest: Vec<usize> = (0..batch.num_columns()).filter(|i| *i != index).collect();
-    Ok(batch.project(&rest)?)
+    let rest: Vec<usize> = (0..selected.num_columns())
+        .filter(|i| *i != index)
+        .collect();
+    let blocks = blocks
+        .iter()
+        .map(|block| Ok(block.project(&rest)?))
+        .collect::<Result<_>>()?;
+    Ok((selected.project(&rest)?, blocks))
 }
 
 /// Identity is assigned over the immutable stored rows, not the selected
@@ -488,15 +502,17 @@ fn split_into_chunks(
         .into_iter()
         .filter_map(|name| Some((name, batch.column_by_name(name)?.as_list::<i32>())))
         .collect();
-    let timestamps_of = |list: &ListArray, row: usize| -> Vec<i64> {
-        list.value(row)
-            .as_struct()
-            .column_by_name(TIMESTAMP)
-            .expect("canonical")
-            .as_primitive::<TimestampMillisecondType>()
-            .values()
-            .to_vec()
-    };
+    let timestamps: Vec<&[i64]> = lists
+        .iter()
+        .map(|(_, list)| {
+            let entries = list.values().as_struct();
+            &entries
+                .column_by_name(TIMESTAMP)
+                .expect("canonical")
+                .as_primitive::<TimestampMillisecondType>()
+                .values()[..]
+        })
+        .collect();
 
     // Chunk `c` is series `rows[c]`'s entries `bounds[l][c]..bounds[l][c + 1]`
     // of each list `l`.
@@ -505,29 +521,26 @@ fn split_into_chunks(
         .iter()
         .map(|(_, list)| vec![list.value_offsets()[0]])
         .collect();
+    // What is left of each list in the current row.
+    let mut left: Vec<&[i64]> = Vec::with_capacity(lists.len());
     for row in 0..batch.num_rows() {
-        let each: Vec<Vec<i64>> = lists
-            .iter()
-            .map(|(_, list)| timestamps_of(list, row))
-            .collect();
-        let mut timestamps = each.concat();
-        timestamps.sort_unstable();
-        let mut start = 0;
+        left.clear();
+        left.extend(lists.iter().zip(&timestamps).map(|((_, list), ts)| {
+            let offsets = list.value_offsets();
+            &ts[offsets[row] as usize..offsets[row + 1] as usize]
+        }));
         loop {
-            let mut next = (start + 1).min(timestamps.len());
-            while next < timestamps.len() && timestamps[next] - timestamps[start] <= chunk_ms {
-                next += 1;
-            }
+            // An empty row is one empty chunk.
+            let first = left.iter().filter_map(|ts| ts.first()).min().copied();
             rows.push(row as u32);
-            for (((_, list), ts), bounds) in lists.iter().zip(&each).zip(&mut bounds) {
-                let end = match timestamps[..next].last() {
-                    Some(last) => ts.partition_point(|t| t <= last),
-                    None => 0,
-                };
-                bounds.push(list.value_offsets()[row] + end as i32);
+            for (ts, bounds) in left.iter_mut().zip(&mut bounds) {
+                let taken = first.map_or(0, |first| {
+                    ts.iter().take_while(|t| **t - first <= chunk_ms).count()
+                });
+                *ts = &ts[taken..];
+                bounds.push(bounds[bounds.len() - 1] + taken as i32);
             }
-            start = next;
-            if start == timestamps.len() {
+            if left.iter().all(|ts| ts.is_empty()) {
                 break;
             }
         }

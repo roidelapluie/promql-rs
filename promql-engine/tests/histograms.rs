@@ -229,6 +229,25 @@ fn a_selection_of_floats_carries_no_histograms_column() {
     assert!(matches!(refused, Err(EngineError::Unsupported(_))));
 }
 
+/// The column is for the histograms handed over, not for those the series
+/// holds elsewhere: with it, a query over floats would be refused.
+#[test]
+fn a_histogram_outside_the_time_range_does_not_refuse_a_float_query() {
+    let build = || {
+        let series = Series::new(&[("__name__", "x")], vec![600_000], vec![7.0])
+            .and_then(|s| s.with_histograms(vec![(0, FloatHistogram::default())]))
+            .unwrap();
+        MemorySeriesSource::try_new(vec![series]).unwrap()
+    };
+    for source in [build(), build().blocks(NonZeroU64::new(60_000).unwrap())] {
+        let result = engine(8192).instant_query(&source, "sum(x)", 600_000);
+        let InstantResult::Vector(batches) = result.unwrap() else {
+            panic!("a vector");
+        };
+        assert_eq!(series::decode(&batches).unwrap()[0].values(), [7.0]);
+    }
+}
+
 /// One row longer than the evaluator's work unit (32,768), so its merged
 /// samples outlive several suspensions of the push.
 #[test]

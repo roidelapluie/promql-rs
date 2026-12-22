@@ -75,13 +75,13 @@ impl SingleSeriesSamples {
         }
     }
 
-    pub(crate) fn for_each(&self, mut f: impl FnMut(i64, f64)) {
-        match self {
-            Self::Inline(point) => point.iter().for_each(|&(t, v)| f(t, v)),
-            Self::Heap { timestamps, values } => {
-                timestamps.iter().zip(values).for_each(|(&t, &v)| f(t, v))
-            }
-        }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (i64, f64)> + '_ {
+        let (inline, timestamps, values): (_, &[i64], &[f64]) = match self {
+            Self::Inline(point) => (*point, &[], &[]),
+            Self::Heap { timestamps, values } => (None, timestamps, values),
+        };
+        let heap = timestamps.iter().copied().zip(values.iter().copied());
+        inline.into_iter().chain(heap)
     }
 
     pub(crate) fn append_to(&self, output: &mut SamplesBuilder) {
@@ -215,6 +215,12 @@ impl SeriesFold {
         self.iterator.as_mut().is_none_or(|iterator| {
             iterator.close_budgeted(context, budget, |t, v| output.push(t, v))
         })
+    }
+
+    /// See [`BufferedSeriesIterator::latest`]. `None` once the input is
+    /// released.
+    pub(crate) fn latest(&self, context: &EvalContext) -> Option<f64> {
+        self.iterator.as_ref()?.latest(context)
     }
 
     pub(crate) fn release_input(&mut self) {

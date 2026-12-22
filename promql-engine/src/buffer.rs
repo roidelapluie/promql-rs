@@ -281,6 +281,19 @@ impl BufferedSeriesIterator {
         true
     }
 
+    /// The value of the only buffered sample a later selector step can still
+    /// pick, once a push has returned true. Every ready step has then been
+    /// answered, so the next one looks past all of the buffer and picks its
+    /// last sample, or a later one.
+    pub(crate) fn latest(&self, context: &EvalContext) -> Option<f64> {
+        debug_assert!(matches!(context.kernel(), Kernel::Selector(_)));
+        match &self.state {
+            SeriesState::Window(w) if w.next_step >= context.steps() => None,
+            SeriesState::Window(w) => w.vs.last().copied(),
+            SeriesState::Candidate { sample, .. } => sample.map(|(_, v)| v),
+        }
+    }
+
     pub(crate) fn size(&self) -> usize {
         std::mem::size_of::<Self>()
             + match &self.state {

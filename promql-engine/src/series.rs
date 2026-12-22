@@ -806,41 +806,39 @@ fn coalesce_samples(run: &[Series]) -> Result<StructArray, SeriesError> {
 /// samples, so only row-sized columns and offsets need filtering; copying
 /// the sample children would duplicate the answer for no semantic change.
 pub fn drop_empty(batch: &RecordBatch) -> RecordBatch {
-    let samples = batch
-        .column_by_name(SAMPLES)
-        .expect("validated")
-        .as_list::<i32>();
     if (0..batch.num_rows()).all(|row| !is_empty_row(batch, row)) {
         return batch.clone();
     }
     let mask =
         BooleanArray::from_iter((0..batch.num_rows()).map(|row| Some(!is_empty_row(batch, row))));
     let predicate = FilterBuilder::new(&mask).optimize().build();
-    let mut offsets = Vec::with_capacity(predicate.count() + 1);
-    // Sliced lists may start inside their retained child array.
-    offsets.push(samples.offsets()[0]);
-    for row in 0..batch.num_rows() {
-        if mask.value(row) {
-            offsets.push(samples.offsets()[row + 1]);
+    let kept = |lists: &ListArray| -> ArrayRef {
+        let mut offsets = Vec::with_capacity(predicate.count() + 1);
+        // Sliced lists may start inside their retained child array.
+        offsets.push(lists.offsets()[0]);
+        for row in 0..batch.num_rows() {
+            if mask.value(row) {
+                offsets.push(lists.offsets()[row + 1]);
+            }
         }
-    }
-    let DataType::List(item) = samples.data_type() else {
-        unreachable!("validated samples list")
+        let DataType::List(item) = lists.data_type() else {
+            unreachable!("validated sample list")
+        };
+        Arc::new(ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(offsets.into()),
+            Arc::clone(lists.values()),
+            None,
+        ))
     };
-    let kept: ArrayRef = Arc::new(ListArray::new(
-        item.clone(),
-        OffsetBuffer::new(offsets.into()),
-        Arc::clone(samples.values()),
-        None,
-    ));
     let columns = batch
         .schema()
         .fields()
         .iter()
         .zip(batch.columns())
         .map(|(field, column)| {
-            if field.name() == SAMPLES {
-                Arc::clone(&kept)
+            if field.name() == SAMPLES || field.name() == HISTOGRAMS {
+                kept(column.as_list::<i32>())
             } else {
                 predicate
                     .filter(column.as_ref())
@@ -1174,6 +1172,30 @@ mod tests {
         assert_eq!(rows[0].label("a"), "1");
         assert!(rows[0].timestamps().is_empty());
         assert_eq!(rows[0].histograms(), [(20, histogram(2.0))]);
+    }
+
+    /// Dropping a row rewrites offsets, never the buckets of the others.
+    #[test]
+    fn drop_empty_shares_the_histograms_it_keeps() {
+        let with = |pod: &str| {
+            series(&[("pod", pod)], &[])
+                .with_histograms(vec![(1, histogram(1.0))])
+                .unwrap()
+        };
+        let rows = [with("a"), series(&[("pod", "b")], &[]), with("c")];
+        let block = Block {
+            start_ms: 0,
+            end_ms: 10,
+        };
+        let batch = encode(&["pod".to_string()], &rows, block).unwrap();
+        let kept = drop_empty(&batch);
+        assert_eq!(kept.num_rows(), 2);
+        let child = |b: &RecordBatch| {
+            let lists = b.column_by_name(HISTOGRAMS).unwrap().as_list::<i32>();
+            Arc::clone(lists.values())
+        };
+        assert!(Arc::ptr_eq(&child(&batch), &child(&kept)));
+        assert_eq!(decode(&[kept]).unwrap()[1].histograms().len(), 1);
     }
 
     #[test]
