@@ -680,6 +680,32 @@ fn a_pair_without_an_answer_leaves_room_for_the_fill() {
     assert_eq!(answer(&got), want);
 }
 
+/// `fill_left` stands in for the left operand under `group_right` too, where
+/// it is the "one" side. Checked against Prometheus at ccdfcea8.
+#[test]
+fn a_fill_stands_in_for_the_operand_it_names_under_group_right() {
+    let one = r#"one{pod="a"} {{schema:0 count:1 sum:1 buckets:[1]}}"#;
+    let many = r#"many{pod="b", x="1"} {{schema:0 count:1 sum:1 buckets:[1]}}"#;
+    let source = MemorySeriesSource::from_descriptions(
+        &[one, many].map(|l| promql_parser::parse_series_desc(l).unwrap()),
+        30.0,
+    );
+    let options = EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all());
+    let engine = Engine::blocking_with_options(options).unwrap();
+    let query = "one * on (pod) group_right fill_left (3) fill_right (5) many";
+    let batches = engine
+        .range_query(&source, query, &RangeQuery::new(0, 0, 30_000))
+        .unwrap();
+    let got: Vec<_> = answer(&series::decode(&batches).unwrap())
+        .into_iter()
+        .map(|(pod, points)| match &points[..] {
+            [(0, Point::Histogram(h))] => (pod, h.count),
+            other => panic!("{pod}: {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, [("a".to_owned(), 5.0), ("b".to_owned(), 3.0)]);
+}
+
 /// Of the samples a group has at a step: the sum, or nothing if they are of
 /// both kinds or have both exponential and custom buckets.
 fn total(points: &[Point], averages: bool) -> Option<Point> {
