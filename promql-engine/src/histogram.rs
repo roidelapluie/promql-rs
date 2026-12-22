@@ -439,6 +439,24 @@ impl<'a> HistogramsReader<'a> {
         }
     }
 
+    /// The heap [`get`](Self::get) takes for sample `i`, without decoding it.
+    pub(crate) fn decoded_size(&self, i: usize) -> usize {
+        let h = self.histograms;
+        let len = |lists: &ArrayRef| lists.as_list::<i32>().value_length(i) as usize;
+        let (positive, negative) = (h.column(6).as_struct(), h.column(7).as_struct());
+        [
+            positive.column(0),
+            positive.column(1),
+            negative.column(0),
+            negative.column(1),
+            h.column(8),
+        ]
+        .map(len)
+        .iter()
+        .sum::<usize>()
+            * 8
+    }
+
     /// Decode sample `i` of the column.
     pub(crate) fn get(&self, i: usize) -> Result<FloatHistogram, SeriesError> {
         let h = self.histograms;
