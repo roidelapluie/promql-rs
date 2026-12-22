@@ -6,8 +6,10 @@
 //!                counter_reset_hint: UInt8,
 //!                schema: Int32,
 //!                zero_threshold, zero_count, count, sum: Float64,
-//!                positive_spans, negative_spans: List<Struct<offset: Int32, length: UInt32>>,
-//!                positive_buckets, negative_buckets, custom_values: List<Float64>>>>
+//!                positive, negative: Struct<
+//!                  spans: List<Struct<offset: Int32, length: UInt32>>,
+//!                  bucket_counts: List<Float64>>,
+//!                custom_values: List<Float64>>>>
 //! ```
 //!
 //! It is Prometheus's `promql.Series.Histograms` next to `Floats`: a second
@@ -17,12 +19,18 @@
 //! histogram samples; a float-only selection keeps the shape it always had.
 //! One timestamp is in at most one of the two lists.
 //!
-//! Fields follow `histogram.FloatHistogram`, bucket counts absolute. A stale
+//! Fields follow `histogram.FloatHistogram`, bucket counts absolute. The two
+//! sides are grouped as OpenTelemetry's Arrow protocol groups them, but bucket
+//! indexes are Prometheus's: bucket 0 is `(1/base, 1]` here and `(1, base]`
+//! there, and spans can skip empty buckets where OTAP lists every one.
+//!
+//! A stale
 //! marker is a histogram whose `sum` is StaleNaN, as upstream marks one, so
 //! `sum` must keep its exact bits. Nothing is nullable.
 //!
-//! No operator reads the column yet: planning a selection that carries it
-//! fails rather than answering from the floats alone.
+//! Only an instant selector reads the column so far. Planning any operator
+//! over a selection that carries it fails rather than answering from the
+//! floats alone.
 
 use std::sync::Arc;
 
@@ -80,10 +88,24 @@ fn item(data_type: DataType) -> FieldRef {
     Arc::new(Field::new(LIST_ITEM, data_type, false))
 }
 
+/// The buckets of one side of a histogram.
+fn side_fields() -> Fields {
+    Fields::from(vec![
+        Field::new(
+            "spans",
+            DataType::List(item(DataType::Struct(span_fields()))),
+            false,
+        ),
+        Field::new(
+            "bucket_counts",
+            DataType::List(item(DataType::Float64)),
+            false,
+        ),
+    ])
+}
+
 /// The fields of one histogram, in the order the arrays are laid out.
 pub fn histogram_fields() -> Fields {
-    let floats = || DataType::List(item(DataType::Float64));
-    let spans = || DataType::List(item(DataType::Struct(span_fields())));
     Fields::from(vec![
         Field::new("counter_reset_hint", DataType::UInt8, false),
         Field::new("schema", DataType::Int32, false),
@@ -91,11 +113,13 @@ pub fn histogram_fields() -> Fields {
         Field::new("zero_count", DataType::Float64, false),
         Field::new("count", DataType::Float64, false),
         Field::new("sum", DataType::Float64, false),
-        Field::new("positive_spans", spans(), false),
-        Field::new("negative_spans", spans(), false),
-        Field::new("positive_buckets", floats(), false),
-        Field::new("negative_buckets", floats(), false),
-        Field::new("custom_values", floats(), false),
+        Field::new("positive", DataType::Struct(side_fields()), false),
+        Field::new("negative", DataType::Struct(side_fields()), false),
+        Field::new(
+            "custom_values",
+            DataType::List(item(DataType::Float64)),
+            false,
+        ),
     ])
 }
 
@@ -192,6 +216,28 @@ impl SpanLists {
     }
 }
 
+/// One side's `Struct<spans, bucket_counts>` under construction.
+#[derive(Debug, Default)]
+struct Side {
+    spans: SpanLists,
+    bucket_counts: FloatLists,
+}
+
+impl Side {
+    fn push(&mut self, spans: &[Span], bucket_counts: &[f64]) {
+        self.spans.push(spans);
+        self.bucket_counts.push(bucket_counts);
+    }
+
+    fn finish(self) -> ArrayRef {
+        Arc::new(StructArray::new(
+            side_fields(),
+            vec![self.spans.finish(), self.bucket_counts.finish()],
+            None,
+        ))
+    }
+}
+
 /// Rows of a [`HISTOGRAMS`] column under construction.
 ///
 /// Samples go to the open row until [`finish_row`](Self::finish_row); a row
@@ -205,10 +251,8 @@ pub struct HistogramsBuilder {
     zero_counts: Vec<f64>,
     counts: Vec<f64>,
     sums: Vec<f64>,
-    positive_spans: SpanLists,
-    negative_spans: SpanLists,
-    positive_buckets: FloatLists,
-    negative_buckets: FloatLists,
+    positive: Side,
+    negative: Side,
     custom_values: FloatLists,
     offsets: Vec<i32>,
 }
@@ -223,10 +267,8 @@ impl Default for HistogramsBuilder {
             zero_counts: Vec::new(),
             counts: Vec::new(),
             sums: Vec::new(),
-            positive_spans: SpanLists::default(),
-            negative_spans: SpanLists::default(),
-            positive_buckets: FloatLists::default(),
-            negative_buckets: FloatLists::default(),
+            positive: Side::default(),
+            negative: Side::default(),
             custom_values: FloatLists::default(),
             offsets: vec![0],
         }
@@ -243,16 +285,44 @@ impl HistogramsBuilder {
         self.zero_counts.push(h.zero_count);
         self.counts.push(h.count);
         self.sums.push(h.sum);
-        self.positive_spans.push(&h.positive_spans);
-        self.negative_spans.push(&h.negative_spans);
-        self.positive_buckets.push(&h.positive_buckets);
-        self.negative_buckets.push(&h.negative_buckets);
+        self.positive.push(&h.positive_spans, &h.positive_buckets);
+        self.negative.push(&h.negative_spans, &h.negative_buckets);
         self.custom_values.push(&h.custom_values);
     }
 
     /// Close the open row.
     pub fn finish_row(&mut self) {
         self.offsets.push(list_end(self.ts.len()));
+    }
+
+    /// What the buffers own.
+    pub(crate) fn size(&self) -> usize {
+        let f64s = [
+            &self.zero_thresholds,
+            &self.zero_counts,
+            &self.counts,
+            &self.sums,
+            &self.positive.bucket_counts.values,
+            &self.negative.bucket_counts.values,
+            &self.custom_values.values,
+        ];
+        let i32s = [
+            &self.schemas,
+            &self.positive.spans.starts,
+            &self.positive.spans.offsets,
+            &self.positive.bucket_counts.offsets,
+            &self.negative.spans.starts,
+            &self.negative.spans.offsets,
+            &self.negative.bucket_counts.offsets,
+            &self.custom_values.offsets,
+            &self.offsets,
+        ];
+        let u32s = [&self.positive.spans.lengths, &self.negative.spans.lengths];
+        self.ts.capacity() * 8
+            + self.hints.capacity()
+            + f64s.iter().map(|v| v.capacity() * 8).sum::<usize>()
+            + i32s.iter().map(|v| v.capacity() * 4).sum::<usize>()
+            + u32s.iter().map(|v| v.capacity() * 4).sum::<usize>()
     }
 
     /// Every finished row. Samples pushed after the last
@@ -269,10 +339,8 @@ impl HistogramsBuilder {
                 Arc::new(Float64Array::from(self.zero_counts)),
                 Arc::new(Float64Array::from(self.counts)),
                 Arc::new(Float64Array::from(self.sums)),
-                self.positive_spans.finish(),
-                self.negative_spans.finish(),
-                self.positive_buckets.finish(),
-                self.negative_buckets.finish(),
+                self.positive.finish(),
+                self.negative.finish(),
                 self.custom_values.finish(),
             ],
             None,
@@ -310,16 +378,16 @@ pub fn histograms_at(
     let ts = samples.column(0).as_primitive::<TimestampMillisecondType>();
     let h = samples.column(1).as_struct();
     let f64_at = |field: usize, i: usize| h.column(field).as_primitive::<Float64Type>().value(i);
-    let floats_at = |field: usize, i: usize| {
-        h.column(field)
+    let floats_at = |lists: &ArrayRef, i: usize| {
+        lists
             .as_list::<i32>()
             .value(i)
             .as_primitive::<Float64Type>()
             .values()
             .to_vec()
     };
-    let spans_at = |field: usize, i: usize| {
-        let spans = h.column(field).as_list::<i32>().value(i);
+    let spans_at = |lists: &ArrayRef, i: usize| {
+        let spans = lists.as_list::<i32>().value(i);
         let spans = spans.as_struct();
         let offsets = spans.column(0).as_primitive::<Int32Type>().values();
         let lengths = spans.column(1).as_primitive::<UInt32Type>().values();
@@ -329,6 +397,7 @@ pub fn histograms_at(
             .map(|(&offset, &length)| Span { offset, length })
             .collect()
     };
+    let (positive, negative) = (h.column(6).as_struct(), h.column(7).as_struct());
     (0..samples.len())
         .map(|i| {
             let histogram = FloatHistogram {
@@ -338,15 +407,22 @@ pub fn histograms_at(
                 zero_count: f64_at(3, i),
                 count: f64_at(4, i),
                 sum: f64_at(5, i),
-                positive_spans: spans_at(6, i),
-                negative_spans: spans_at(7, i),
-                positive_buckets: floats_at(8, i),
-                negative_buckets: floats_at(9, i),
-                custom_values: floats_at(10, i).into(),
+                positive_spans: spans_at(positive.column(0), i),
+                negative_spans: spans_at(negative.column(0), i),
+                positive_buckets: floats_at(positive.column(1), i),
+                negative_buckets: floats_at(negative.column(1), i),
+                custom_values: floats_at(h.column(8), i).into(),
             };
             Ok((ts.value(i), histogram))
         })
         .collect()
+}
+
+/// The heap a histogram owns, custom bounds included whoever shares them.
+pub(crate) fn heap_size(h: &FloatHistogram) -> usize {
+    (h.positive_spans.capacity() + h.negative_spans.capacity()) * std::mem::size_of::<Span>()
+        + (h.positive_buckets.capacity() + h.negative_buckets.capacity() + h.custom_values.len())
+            * std::mem::size_of::<f64>()
 }
 
 #[cfg(test)]

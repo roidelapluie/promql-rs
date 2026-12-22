@@ -32,6 +32,7 @@ use datafusion::arrow::array::{AsArray, RecordBatch, StringViewArray};
 use datafusion::arrow::datatypes::TimestampMillisecondType;
 
 use crate::error::EngineError;
+use crate::histogram::HISTOGRAMS;
 use crate::series::{self, BLOCK_START, LABELS, SAMPLES, TIMESTAMP};
 
 /// Prometheus's own sentence, word for word: the conformance suite
@@ -74,8 +75,9 @@ pub(crate) fn finalize(
 /// index ordering serves both duplicate checking and zero-copy output.
 struct OrderedRows<'a> {
     columns: Vec<Vec<&'a StringViewArray>>,
-    timestamps: Vec<&'a [i64]>,
-    offsets: Vec<&'a [i32]>,
+    /// Per batch, each sample list's timestamps and offsets: the floats',
+    /// then the histograms' where the result has any.
+    lists: Vec<Vec<(&'a [i64], &'a [i32])>>,
     order: Vec<(usize, usize)>,
     already_sorted: bool,
 }
@@ -85,8 +87,7 @@ impl<'a> OrderedRows<'a> {
     fn new(batches: &'a [RecordBatch]) -> Result<Self, EngineError> {
         let mut columns = Vec::with_capacity(batches.len());
         let mut starts = Vec::with_capacity(batches.len());
-        let mut timestamps = Vec::with_capacity(batches.len());
-        let mut offsets = Vec::with_capacity(batches.len());
+        let mut lists = Vec::with_capacity(batches.len());
         for batch in batches {
             // `compare` pairs fields by position across batches.
             if batch.schema_ref() != batches[0].schema_ref() {
@@ -108,20 +109,23 @@ impl<'a> OrderedRows<'a> {
                     .expect("validated")
                     .as_primitive::<TimestampMillisecondType>(),
             );
-            let samples = batch
-                .column_by_name(SAMPLES)
-                .expect("validated")
-                .as_list::<i32>();
-            offsets.push(samples.value_offsets());
-            timestamps.push(
-                samples
-                    .values()
-                    .as_struct()
-                    .column_by_name(TIMESTAMP)
-                    .expect("validated")
-                    .as_primitive::<TimestampMillisecondType>()
-                    .values()
-                    .as_ref(),
+            lists.push(
+                [SAMPLES, HISTOGRAMS]
+                    .iter()
+                    .filter_map(|name| batch.column_by_name(name))
+                    .map(|column| {
+                        let samples = column.as_list::<i32>();
+                        let timestamps = samples
+                            .values()
+                            .as_struct()
+                            .column_by_name(TIMESTAMP)
+                            .expect("validated")
+                            .as_primitive::<TimestampMillisecondType>()
+                            .values()
+                            .as_ref();
+                        (timestamps, samples.value_offsets())
+                    })
+                    .collect(),
             );
         }
         let mut order: Vec<(usize, usize)> = batches
@@ -139,16 +143,18 @@ impl<'a> OrderedRows<'a> {
         }
         Ok(Self {
             columns,
-            timestamps,
-            offsets,
+            lists,
             order,
             already_sorted,
         })
     }
 
-    fn timestamps_at(&self, (batch, row): (usize, usize)) -> &'a [i64] {
-        let offsets = self.offsets[batch];
-        &self.timestamps[batch][offsets[row] as usize..offsets[row + 1] as usize]
+    /// The timestamps of a row's samples, one span per kind it holds.
+    fn timestamps_at(&self, (batch, row): (usize, usize)) -> impl Iterator<Item = &'a [i64]> + '_ {
+        self.lists[batch]
+            .iter()
+            .map(move |(ts, offsets)| &ts[offsets[row] as usize..offsets[row + 1] as usize])
+            .filter(|span| !span.is_empty())
     }
 
     fn reject_same_labelset(&self) -> Result<(), EngineError> {
@@ -164,8 +170,7 @@ impl<'a> OrderedRows<'a> {
                 let mut last = None;
                 let disjoint = self.order[from..to]
                     .iter()
-                    .map(|&at| self.timestamps_at(at))
-                    .filter(|s| !s.is_empty())
+                    .flat_map(|&at| self.timestamps_at(at))
                     .all(|span| {
                         let separated = last.is_none_or(|last| last < span[0]);
                         last = span.last().copied();
@@ -176,8 +181,7 @@ impl<'a> OrderedRows<'a> {
                 if !disjoint {
                     let mut spans: Vec<&[i64]> = self.order[from..to]
                         .iter()
-                        .map(|&at| self.timestamps_at(at))
-                        .filter(|s| !s.is_empty())
+                        .flat_map(|&at| self.timestamps_at(at))
                         .collect();
                     if !spans.is_sorted_by_key(|s| s[0]) {
                         spans.sort_by_key(|s| s[0]);
@@ -494,7 +498,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<TimestampMillisecondType>();
             assert_eq!(
-                rows.timestamps_at((batch, 0)).as_ptr(),
+                rows.timestamps_at((batch, 0)).next().unwrap().as_ptr(),
                 timestamps.values().as_ptr()
             );
         }

@@ -113,7 +113,8 @@ impl ExecutionOptions {
 /// the canonical schema ([`crate::series`]); a scalar and a string are not
 /// series, so they come back as plain values.
 ///
-/// A `Vector` row holds one sample, stamped with the evaluation time. A
+/// A `Vector` row holds one sample, a float in `samples` or a native
+/// histogram in `histograms`, stamped with the evaluation time. A
 /// `Matrix` row holds the samples of a range selector under their own
 /// timestamps, one row per chunk, so a label set may span several rows
 /// that [`series::coalesce`] joins.

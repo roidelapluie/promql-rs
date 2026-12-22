@@ -75,6 +75,15 @@ impl SingleSeriesSamples {
         }
     }
 
+    pub(crate) fn for_each(&self, mut f: impl FnMut(i64, f64)) {
+        match self {
+            Self::Inline(point) => point.iter().for_each(|&(t, v)| f(t, v)),
+            Self::Heap { timestamps, values } => {
+                timestamps.iter().zip(values).for_each(|(&t, &v)| f(t, v))
+            }
+        }
+    }
+
     pub(crate) fn append_to(&self, output: &mut SamplesBuilder) {
         match self {
             Self::Inline(None) => {}

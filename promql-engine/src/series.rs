@@ -11,6 +11,7 @@
 //! samples      List<Struct<timestamp: Timestamp(ms), value: Float64>>
 //! block_start  Timestamp(ms)                 window ends the block answers, from here
 //! block_end    Timestamp(ms)                 to here, exclusive
+//! histograms   List<Struct<timestamp, histogram>>  only when there are any, see [`crate::histogram`]
 //! series_id    UInt64 | FixedSizeBinary(n>0) mandatory for raw sources, absent from results
 //! ```
 //!
@@ -80,9 +81,10 @@ use datafusion::arrow::datatypes::{
     TimestampMillisecondType,
 };
 use datafusion::arrow::error::ArrowError;
+use promql_model::histogram::FloatHistogram;
 
 use crate::error::SeriesError;
-use crate::histogram::HISTOGRAMS;
+use crate::histogram::{histograms_at, histograms_type, HistogramsBuilder, HISTOGRAMS};
 
 /// A message-only [`SeriesError`]. A macro rather than a helper so each
 /// site keeps `format!`'s inline captures.
@@ -219,14 +221,30 @@ pub fn block_of(batch: &RecordBatch, row: usize) -> Block {
 /// the batch.
 pub fn validate(schema: &Schema) -> Result<(), SeriesError> {
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    if names != [LABELS, SAMPLES, BLOCK_START, BLOCK_END]
-        && names != [LABELS, SAMPLES, BLOCK_START, BLOCK_END, SERIES_ID]
-    {
+    let rest = names.strip_prefix(&[LABELS, SAMPLES, BLOCK_START, BLOCK_END]);
+    if !matches!(
+        rest,
+        Some([] | [HISTOGRAMS] | [SERIES_ID] | [HISTOGRAMS, SERIES_ID])
+    ) {
         return Err(invalid!(
             "expected exactly the columns `{LABELS}`, `{SAMPLES}`, `{BLOCK_START}` and \
-             `{BLOCK_END}`, optionally followed by `{SERIES_ID}`, in that order, got {}",
+             `{BLOCK_END}`, optionally followed by `{HISTOGRAMS}` and `{SERIES_ID}`, in that \
+             order, got {}",
             names.join(", ")
         ));
+    }
+
+    if let Ok(histograms) = schema.field_with_name(HISTOGRAMS) {
+        if histograms.is_nullable() {
+            return Err(invalid!("`{HISTOGRAMS}` must not be nullable"));
+        }
+        if histograms.data_type() != &histograms_type() {
+            return Err(invalid!(
+                "`{HISTOGRAMS}` is {}, expected {}",
+                histograms.data_type(),
+                histograms_type()
+            ));
+        }
     }
 
     if let Ok(id) = schema.field_with_name(SERIES_ID) {
@@ -347,6 +365,9 @@ pub struct Series {
     labels: StructArray,
     /// The `(timestamp, value)` structs, timestamps strictly ascending.
     samples: StructArray,
+    /// Native-histogram samples, timestamps strictly ascending and none of
+    /// them in `samples`.
+    histograms: Vec<(i64, FloatHistogram)>,
 }
 
 impl Series {
@@ -407,7 +428,41 @@ impl Series {
             ],
             None,
         );
-        Ok(Series { labels, samples })
+        Ok(Series {
+            labels,
+            samples,
+            histograms: Vec::new(),
+        })
+    }
+
+    /// This series with native-histogram samples beside its floats, as
+    /// `promql.Series` holds both. Timestamps ascend, and a timestamp is a
+    /// float's or a histogram's, not both.
+    pub fn with_histograms(
+        mut self,
+        histograms: Vec<(i64, FloatHistogram)>,
+    ) -> Result<Series, SeriesError> {
+        if let Some(w) = histograms.windows(2).find(|w| w[0].0 >= w[1].0) {
+            return Err(invalid!(
+                "histogram timestamps must be strictly ascending; {} is followed by {}",
+                w[0].0,
+                w[1].0
+            ));
+        }
+        let floats = self.timestamps();
+        if let Some((t, _)) = histograms
+            .iter()
+            .find(|(t, _)| floats.binary_search(t).is_ok())
+        {
+            return Err(invalid!("timestamp {t} holds both a float and a histogram"));
+        }
+        self.histograms = histograms;
+        Ok(self)
+    }
+
+    /// Native-histogram samples, timestamps strictly ascending.
+    pub fn histograms(&self) -> &[(i64, FloatHistogram)] {
+        &self.histograms
     }
 
     /// The value of one label, `""` when the series does not have it, as
@@ -482,6 +537,9 @@ pub fn label_names_of(series: &[Series]) -> Vec<String> {
 /// silently dropping a label would merge two series into one. Two series
 /// with the same label set are an error too: with whole series this
 /// cannot be a second chunk, so it is one series split in two.
+///
+/// The batch has a `histograms` column only if one of the series holds
+/// histograms, so batches of one stream must agree on that as well.
 pub fn encode(
     names: &[String],
     series: &[Series],
@@ -575,11 +633,21 @@ pub fn encode(
         None,
     );
     let [block_start, block_end] = block.columns(series.len());
-    RecordBatch::try_new(
-        schema(&names),
-        vec![Arc::new(labels), Arc::new(samples), block_start, block_end],
-    )
-    .map_err(SeriesError::from)
+    let mut fields = schema(&names).fields().to_vec();
+    let mut columns: Vec<ArrayRef> =
+        vec![Arc::new(labels), Arc::new(samples), block_start, block_end];
+    if series.iter().any(|s| !s.histograms.is_empty()) {
+        let mut builder = HistogramsBuilder::default();
+        for s in series {
+            for (t, h) in &s.histograms {
+                builder.push(*t, h);
+            }
+            builder.finish_row();
+        }
+        fields.push(Arc::new(Field::new(HISTOGRAMS, histograms_type(), false)));
+        columns.push(Arc::new(builder.finish()));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(SeriesError::from)
 }
 
 /// The rows of canonical batches, as zero-copy slices, one [`Series`]
@@ -598,17 +666,27 @@ pub fn decode(batches: &[RecordBatch]) -> Result<Vec<Series>, SeriesError> {
             .column_by_name(SAMPLES)
             .expect("validated")
             .as_list::<i32>();
+        let histograms = batch.column_by_name(HISTOGRAMS);
         for row in 0..batch.num_rows() {
-            if samples.value_length(row) == 0 {
+            if is_empty_row(batch, row) {
                 continue;
             }
             out.push(Series {
                 labels: labels.slice(row, 1),
                 samples: samples.value(row).as_struct().clone(),
+                histograms: histograms.map_or(Ok(Vec::new()), |h| histograms_at(h, row))?,
             });
         }
     }
     Ok(out)
+}
+
+/// Whether a row holds no sample of either kind.
+fn is_empty_row(batch: &RecordBatch, row: usize) -> bool {
+    [SAMPLES, HISTOGRAMS]
+        .iter()
+        .filter_map(|name| batch.column_by_name(name))
+        .all(|lists| lists.as_list::<i32>().value_length(row) == 0)
 }
 
 /// [`decode`]'s evaluated rows joined into a Prometheus matrix, following
@@ -630,10 +708,21 @@ pub fn coalesce(series: Vec<Series>) -> Result<Vec<Series>, SeriesError> {
             1 => out.push(run.pop().expect("one")),
             _ => {
                 let samples = coalesce_samples(run)?;
-                out.push(Series {
+                let mut histograms: Vec<_> = run
+                    .iter_mut()
+                    .flat_map(|s| std::mem::take(&mut s.histograms))
+                    .collect();
+                histograms.sort_by_key(|(t, _)| *t);
+                let joined = Series {
                     labels: run[0].labels.clone(),
                     samples,
-                });
+                    histograms: Vec::new(),
+                };
+                out.push(
+                    joined
+                        .with_histograms(histograms)
+                        .map_err(|_| invalid!("{}", crate::labelset::SAME_LABELSET))?,
+                );
                 run.clear();
             }
         }
@@ -721,12 +810,11 @@ pub fn drop_empty(batch: &RecordBatch) -> RecordBatch {
         .column_by_name(SAMPLES)
         .expect("validated")
         .as_list::<i32>();
-    if (0..batch.num_rows()).all(|row| samples.value_length(row) > 0) {
+    if (0..batch.num_rows()).all(|row| !is_empty_row(batch, row)) {
         return batch.clone();
     }
-    let mask = BooleanArray::from_iter(
-        (0..batch.num_rows()).map(|row| Some(samples.value_length(row) > 0)),
-    );
+    let mask =
+        BooleanArray::from_iter((0..batch.num_rows()).map(|row| Some(!is_empty_row(batch, row))));
     let predicate = FilterBuilder::new(&mask).optimize().build();
     let mut offsets = Vec::with_capacity(predicate.count() + 1);
     // Sliced lists may start inside their retained child array.
@@ -852,17 +940,27 @@ fn replace_column(
 /// and the ones outside the range are never touched. A batch whose rows
 /// all lie inside the range — the common case for a store that already
 /// pruned by time — is handed back untouched.
-///
-/// A batch with a `histograms` column is refused: only the floats are
-/// clipped, and histograms outside the range would stay behind unnoticed.
 pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBatch, SeriesError> {
-    if batch.column_by_name(HISTOGRAMS).is_some() {
-        return Err(invalid!("cannot clip a batch with a `{HISTOGRAMS}` column"));
+    let mut clipped = batch.clone();
+    for name in [SAMPLES, HISTOGRAMS] {
+        let Some(lists) = batch.column_by_name(name) else {
+            continue;
+        };
+        if let Some(kept) = clip_lists(lists.as_list::<i32>(), start_ms, end_ms)? {
+            let field = Field::new(name, kept.data_type().clone(), false);
+            clipped = replace_column(&clipped, name, field, Arc::new(kept))?;
+        }
     }
-    let samples = batch
-        .column_by_name(SAMPLES)
-        .expect("canonical")
-        .as_list::<i32>();
+    Ok(clipped)
+}
+
+/// [`clip`] for one column of timestamped lists; `None` if every entry is
+/// inside the range.
+fn clip_lists(
+    samples: &ListArray,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Option<ListArray>, SeriesError> {
     let entries = samples.values().as_struct();
     let timestamps = entries
         .column_by_name(TIMESTAMP)
@@ -875,9 +973,9 @@ pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBat
     // mask run-wise (the gap before the range, then the range itself) in
     // one pass over each row rather than a `set_bit` per kept sample.
     let offsets = samples.offsets();
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.num_rows());
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
     let mut untouched = true;
-    for row in 0..batch.num_rows() {
+    for row in 0..samples.len() {
         let (from, to) = (offsets[row] as usize, offsets[row + 1] as usize);
         let window = &timestamps[from..to];
         let lo = from + window.partition_point(|t| *t < start_ms);
@@ -886,7 +984,7 @@ pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBat
         ranges.push((lo, hi));
     }
     if untouched {
-        return Ok(batch.clone());
+        return Ok(None);
     }
 
     let mut mask = BooleanBufferBuilder::new(entries.len());
@@ -904,18 +1002,15 @@ pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBat
     mask.append_n(entries.len() - cursor, false);
 
     let entries = filter(entries, &BooleanArray::new(mask.finish(), None))?;
-    let samples = ListArray::new(
-        sample_item(),
+    let DataType::List(item) = samples.data_type() else {
+        unreachable!("a list column")
+    };
+    Ok(Some(ListArray::new(
+        Arc::clone(item),
         OffsetBuffer::new(clipped.into()),
         entries,
         None,
-    );
-    replace_column(
-        batch,
-        SAMPLES,
-        Field::new(SAMPLES, samples_type(), false),
-        Arc::new(samples),
-    )
+    )))
 }
 
 /// The timestamp and value children of a samples list's entries. Callers
@@ -1053,25 +1148,62 @@ mod tests {
         Series::new(labels, ts, vs).unwrap()
     }
 
-    #[test]
-    fn clip_refuses_histograms_rather_than_keep_them_all() {
-        let floats = encode(&[], &[series(&[], &[(10, 1.0)])], ONE_BLOCK).unwrap();
-        assert!(clip(&floats, 0, 15).is_ok());
+    fn histogram(count: f64) -> FloatHistogram {
+        FloatHistogram {
+            count,
+            ..FloatHistogram::default()
+        }
+    }
 
-        let mut histograms = crate::histogram::HistogramsBuilder::default();
-        histograms.push(20, &Default::default());
-        histograms.finish_row();
-        let mut fields = floats.schema().fields().to_vec();
-        fields.push(Arc::new(Field::new(
-            HISTOGRAMS,
-            crate::histogram::histograms_type(),
-            false,
-        )));
-        let mut columns = floats.columns().to_vec();
-        columns.push(Arc::new(histograms.finish()));
-        let mixed = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-        let e = clip(&mixed, 0, 15).unwrap_err();
-        assert!(e.to_string().contains("`histograms`"), "{e}");
+    /// Both lists are clipped, and a row lives while either has a sample.
+    #[test]
+    fn clip_and_drop_empty_read_both_sample_lists() {
+        let mixed = series(&[("a", "1")], &[(10, 1.0)])
+            .with_histograms(vec![(20, histogram(2.0)), (30, histogram(3.0))])
+            .unwrap();
+        let floats = series(&[("a", "2")], &[(10, 4.0)]);
+        let batch = encode(&["a".into()], &[mixed, floats], ONE_BLOCK).unwrap();
+        validate(&batch.schema()).unwrap();
+
+        let clipped = clip(&batch, 15, 25).unwrap();
+        assert_eq!(clipped.num_rows(), 2);
+        let kept = drop_empty(&clipped);
+        assert_eq!(kept.num_rows(), 1);
+        let rows = decode(&[clipped]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label("a"), "1");
+        assert!(rows[0].timestamps().is_empty());
+        assert_eq!(rows[0].histograms(), [(20, histogram(2.0))]);
+    }
+
+    #[test]
+    fn a_timestamp_is_a_float_or_a_histogram() {
+        let floats = || series(&[], &[(10, 1.0), (20, 1.0)]);
+        let ok = floats().with_histograms(vec![(15, histogram(1.0))]);
+        assert_eq!(ok.unwrap().histograms().len(), 1);
+        assert!(floats()
+            .with_histograms(vec![(20, histogram(1.0))])
+            .is_err());
+        assert!(floats()
+            .with_histograms(vec![(15, histogram(1.0)), (15, histogram(1.0))])
+            .is_err());
+    }
+
+    #[test]
+    fn coalesce_joins_histograms_and_rejects_shared_timestamps() {
+        let part = |t: i64| {
+            series(&[], &[(t, 1.0)])
+                .with_histograms(vec![(t + 1, histogram(t as f64))])
+                .unwrap()
+        };
+        let joined = coalesce(vec![part(10), part(0)]).unwrap();
+        assert_eq!(joined[0].timestamps(), [0, 10]);
+        assert_eq!(
+            joined[0].histograms(),
+            [(1, histogram(0.0)), (11, histogram(10.0))]
+        );
+        // A float at the timestamp of the other row's histogram.
+        assert!(coalesce(vec![part(0), part(1)]).is_err());
     }
 
     /// Consecutive series of one label set join; a label set that comes

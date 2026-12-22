@@ -242,7 +242,7 @@ async fn plan_grid(
                 reads: Some(Reads::default()),
                 ..Above::default()
             };
-            planner.expr(expr, above).await?
+            planner.any_expr(expr, above).await?
         }
     };
     planner.cleanup(planned)
@@ -480,6 +480,8 @@ struct Planned {
     /// Every row is upstream's `DropName: true`, without a [`DROP_NAME`]
     /// label to say so.
     marked: bool,
+    /// The plan has a `histograms` column beside `samples`.
+    histograms: bool,
 }
 
 struct Planner<'a> {
@@ -539,7 +541,10 @@ impl Planner<'_> {
         let stage = self.stage(CLEANUP_STAGE);
         Ok(LogicalPlanBuilder::from(planned.plan)
             .alias(stage)?
-            .project(canonical(drop_name::cleanup(planned.marked).alias(LABELS)))?
+            .project(with_histograms(
+                canonical(drop_name::cleanup(planned.marked).alias(LABELS)),
+                planned.histograms,
+            ))?
             .build()?)
     }
 
@@ -591,13 +596,29 @@ impl Planner<'_> {
         Ok(LogicalPlanBuilder::scan(name, provider_as_source(Arc::new(table)), None)?.build()?)
     }
 
-    /// Plan one node. `above` is what the store will be told sits over
-    /// the selector this subtree bottoms out in.
+    /// Plan an operator's operand. An operator projects the columns it
+    /// computes, so one that does not know `histograms` would lose the
+    /// histogram samples without a word: it plans its operand here, and is
+    /// refused one that carries them.
     fn expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
+        Box::pin(async move {
+            let planned = self.any_expr(expr, above).await?;
+            if planned.histograms {
+                return Err(EngineError::Unsupported(
+                    "an operator over native histograms".into(),
+                ));
+            }
+            Ok(planned)
+        })
+    }
+
+    /// Plan one node, which may answer with histograms. `above` is what the
+    /// store will be told sits over the selector this subtree bottoms out in.
+    fn any_expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
         Box::pin(async move {
             match expr {
                 Expr::VectorSelector(vs) => self.selector(vs, above, selector::Pick::Value).await,
-                Expr::Paren(p) => self.expr(&p.expr, above).await,
+                Expr::Paren(p) => self.any_expr(&p.expr, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
                 Expr::Binary(b) => self.binary(expr, b, above.reads).await,
@@ -606,6 +627,7 @@ impl Planner<'_> {
                 // series over the grid, as `time()` is. A sign over a
                 // number is a scalar-typed unary, which `unary` folds.
                 Expr::NumberLiteral(_) => Ok(Planned {
+                    histograms: false,
                     plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                     label_names: Vec::new(),
                     marked: false,
@@ -640,12 +662,15 @@ impl Planner<'_> {
     }
 
     /// Ask the store for `vs` under `hints` and start a plan on the
-    /// resulting table.
+    /// resulting table. `reads_histograms` is whether the caller's kernel
+    /// can evaluate a selection that holds histograms; the last value says
+    /// whether this one does.
     async fn scan(
         &mut self,
         vs: &VectorSelector,
         hints: SelectHints,
-    ) -> Result<(LogicalPlanBuilder, Vec<String>), EngineError> {
+        reads_histograms: bool,
+    ) -> Result<(LogicalPlanBuilder, Vec<String>, bool), EngineError> {
         reject_unsupported_modifiers(vs)?;
         let table = SelectorTable::try_new(
             self.state,
@@ -659,6 +684,7 @@ impl Planner<'_> {
         // without this a query would be answered from the floats alone.
         // The name is reserved: a column of another type is more likely a
         // source's mistake than one of its own fields.
+        let mut histograms = false;
         if let Ok(field) = table.schema().field_with_name(HISTOGRAMS) {
             let expected = crate::histogram::histograms_type();
             if field.data_type() != &expected {
@@ -667,9 +693,12 @@ impl Planner<'_> {
                     field.data_type()
                 )));
             }
-            return Err(EngineError::Unsupported(
-                "a selection holding native histograms".into(),
-            ));
+            if !reads_histograms {
+                return Err(EngineError::Unsupported(
+                    "a range or smoothed selection holding native histograms".into(),
+                ));
+            }
+            histograms = true;
         }
         let label_names = table.label_names();
         let index = self.selectors;
@@ -679,7 +708,7 @@ impl Planner<'_> {
             provider_as_source(Arc::new(table)),
             None,
         )?;
-        Ok((builder, label_names))
+        Ok((builder, label_names, histograms))
     }
 
     /// `pick` is the value, except under `timestamp(x)`, where the
@@ -717,7 +746,9 @@ impl Planner<'_> {
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
-        let (builder, label_names) = self.scan(vs, hints).await?;
+        let reads_histograms = matches!(kernel, Kernel::Selector(_));
+        let (builder, label_names, histograms) = self.scan(vs, hints, reads_histograms).await?;
+        let histograms = histograms && pick == selector::Pick::Value;
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         let (labels_expr, label_names, marked) = match pick {
@@ -728,8 +759,11 @@ impl Planner<'_> {
                 (expr.alias(LABELS), names, marked)
             }
         };
-        let plan = builder.project(canonical(labels_expr))?.build()?;
+        let plan = builder
+            .project(with_histograms(canonical(labels_expr), histograms))?
+            .build()?;
         Ok(Planned {
+            histograms,
             plan,
             label_names,
             marked,
@@ -774,6 +808,7 @@ impl Planner<'_> {
         let name = call.func.name.as_str();
         if name == "vector" {
             return Ok(Planned {
+                histograms: false,
                 plan: self.scalar_series(|ts| scalar::fold(&call.args[0], ts))?,
                 label_names: Vec::new(),
                 marked: false,
@@ -817,6 +852,7 @@ impl Planner<'_> {
             crate::function::signature(name).is_some_and(|s| s.return_type == ValueType::Scalar);
         if returns_scalar {
             return Ok(Planned {
+                histograms: false,
                 plan: self.scalar_series(|ts| scalar::call(call, ts))?,
                 label_names: Vec::new(),
                 marked: false,
@@ -873,6 +909,7 @@ impl Planner<'_> {
             ))?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names: Vec::new(),
             marked: false,
@@ -908,6 +945,7 @@ impl Planner<'_> {
             .project(whole_grid(labels_expr.alias(LABELS), col(SAMPLES)))?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked: false,
@@ -948,6 +986,7 @@ impl Planner<'_> {
             // forms. Only that family reaches here without a vector:
             // `check_call` has held every other call to its arity.
             None => Planned {
+                histograms: false,
                 plan: self.scalar_series(|ts| Ok(scalar::time(ts)))?,
                 label_names: Vec::new(),
                 marked: false,
@@ -981,6 +1020,7 @@ impl Planner<'_> {
             ])?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1112,6 +1152,7 @@ impl Planner<'_> {
             ])?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1133,6 +1174,7 @@ impl Planner<'_> {
     ) -> Result<Planned, EngineError> {
         if value_type(&u.expr) == ValueType::Scalar {
             return Ok(Planned {
+                histograms: false,
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
                 marked: false,
@@ -1166,6 +1208,7 @@ impl Planner<'_> {
             ])?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1198,6 +1241,7 @@ impl Planner<'_> {
             // Two scalars are a value per step and nothing else, which
             // is the table [`Planner::scalar_series`] already builds.
             _ => Ok(Planned {
+                histograms: false,
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
                 marked: false,
@@ -1264,6 +1308,7 @@ impl Planner<'_> {
             ])?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1394,6 +1439,7 @@ impl Planner<'_> {
         // query leaves empty everywhere is upstream's `resultMetric`
         // to decide, not the planner's.
         Ok(Planned {
+            histograms: false,
             plan,
             label_names: names,
             marked,
@@ -1488,6 +1534,7 @@ impl Planner<'_> {
         let keys = sort::exprs(func, &labels, &input.label_names);
         let plan = LogicalPlanBuilder::from(input.plan).sort(keys)?.build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names: input.label_names,
             marked: input.marked,
@@ -1616,12 +1663,13 @@ impl Planner<'_> {
                 ..above
             },
         );
-        let (builder, input_names) = self.scan(vs, hints).await?;
+        let (builder, input_names, _) = self.scan(vs, hints, false).await?;
         let drops_metric_name = op.drops_metric_name();
         let eval = SeriesEval::try_new(builder.build()?, Kernel::Range(op), params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         if !drops_metric_name {
             return Ok(Planned {
+                histograms: false,
                 plan: builder.project(canonical(col(LABELS)))?.build()?,
                 label_names: input_names,
                 marked: false,
@@ -1633,6 +1681,7 @@ impl Planner<'_> {
             .project(canonical(labels_expr.alias(LABELS)))?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1677,7 +1726,7 @@ impl Planner<'_> {
         // back by the range at the block it cuts. There is no function
         // above the selector to name.
         let hints = self.hints(&params, Some(params.window_ms), Above::default());
-        let (builder, label_names) = self.scan(vs, hints).await?;
+        let (builder, label_names, _) = self.scan(vs, hints, false).await?;
         if let Some(boundary) = boundary {
             // `extendFloats` reads the samples just outside the window,
             // which may lie in another chunk: unlike the filter below it
@@ -1688,6 +1737,7 @@ impl Planner<'_> {
                 .project(canonical(col(LABELS)))?
                 .build()?;
             return Ok(Planned {
+                histograms: false,
                 plan,
                 label_names,
                 marked: false,
@@ -1707,6 +1757,7 @@ impl Planner<'_> {
             ])?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked: false,
@@ -1769,6 +1820,7 @@ impl Planner<'_> {
             .project(canonical(labels::regroup(&label_names).alias(LABELS)))?
             .build()?;
         Ok(Planned {
+            histograms: false,
             plan,
             label_names,
             marked,
@@ -1811,6 +1863,17 @@ fn offset_ms(vs: &VectorSelector) -> Result<i64, EngineError> {
 fn duration_ms(what: &str, secs: f64) -> Result<i64, EngineError> {
     promql_common::model::secs_to_millis(secs)
         .ok_or_else(|| EngineError::Query(format!("{what} {secs}s is out of range")))
+}
+
+/// `columns` followed by the `histograms` column where the input has one.
+fn with_histograms(
+    mut columns: Vec<datafusion::logical_expr::Expr>,
+    histograms: bool,
+) -> Vec<datafusion::logical_expr::Expr> {
+    if histograms {
+        columns.push(col(HISTOGRAMS));
+    }
+    columns
 }
 
 /// The widest `@` timestamp, offset or range this engine will plan.
@@ -2064,22 +2127,28 @@ mod tests {
         }
     }
 
-    /// The evaluator ignores columns it does not know, so every kind of
-    /// selector must refuse histograms instead of answering from the
-    /// floats beside them.
+    /// An operator that cannot read histograms must be refused them instead
+    /// of answering from the floats beside them.
     #[tokio::test]
-    async fn a_selection_holding_histograms_is_refused() {
+    async fn an_operator_that_cannot_read_histograms_is_refused_them() {
         let ctx = SessionContext::new();
         let range = RangeQuery::new(0, 60_000, 30_000);
         let source = Histograms(crate::histogram::histograms_type());
         for query in [
-            "x",
             "rate(x[5m])",
-            "timestamp(x)",
             "absent_over_time(x[5m])",
-            "1 + sum(x)",
+            "x smoothed",
+            "sum(x)",
+            "1 + (x)",
+            "-x",
+            "abs(x)",
+            "x and x",
+            "sort(x)",
+            "scalar(x)",
         ] {
-            let expr = promql_parser::parse_expr(query).expect("query parses");
+            let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
+                .parse_expr(query)
+                .expect("query parses");
             let planned = plan(&ctx.state(), &source, &expr, &range, true).await;
             let Err(e) = planned else {
                 panic!("{query} planned");

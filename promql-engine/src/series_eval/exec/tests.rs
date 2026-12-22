@@ -255,6 +255,8 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
     };
     SeriesStream {
         input: Some(input),
+        histograms: input_schema.index_of(HISTOGRAMS).is_ok(),
+        merged: None,
         schema: exec.schema(),
         fields,
         sample_item,
@@ -1827,4 +1829,59 @@ async fn empty_input_has_no_output_and_all_grids_share_execution() {
             .is_empty());
     }
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// The histograms held for the open series are charged: a pool that cannot
+/// hold them fails the query, and everything is given back.
+#[tokio::test]
+async fn histograms_of_the_open_series_are_charged() {
+    const SAMPLES_HELD: i64 = 200;
+    const BUCKETS: usize = 1_000;
+    let histogram = FloatHistogram {
+        positive_spans: vec![promql_model::histogram::Span {
+            offset: 0,
+            length: BUCKETS as u32,
+        }],
+        positive_buckets: vec![1.; BUCKETS],
+        ..FloatHistogram::default()
+    };
+    let held = SAMPLES_HELD as usize * BUCKETS * 8;
+    // A sample a chunk, one chunk a batch: the input is small, and only the
+    // last sample is picked, so what grows is what the series holds.
+    let chunk = |t: i64| {
+        let row = crate::Series::new(&[("pod", "a")], vec![], vec![])
+            .unwrap()
+            .with_histograms(vec![(t, histogram.clone())])
+            .unwrap();
+        let batch = series::encode(&["pod".into()], &[row], block(0, 1_000)).unwrap();
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(SERIES_ID, DataType::UInt64, false)));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(UInt64Array::from(vec![1])));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let chunks: Vec<_> = (0..SAMPLES_HELD).map(chunk).collect();
+    let source = Raw(chunks);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(500, 500, 1)).await;
+    for (limit, fits) in [(held / 2, false), (held * 2, true)] {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)))
+            .build_arc()
+            .unwrap();
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let exec = lower(&physical);
+        let result = exec.execute(0, ctx.task_ctx()).unwrap();
+        let result: Result<Vec<_>> = futures::TryStreamExt::try_collect(result).await;
+        match result {
+            Ok(batches) => {
+                assert!(fits, "held {held} bytes under a limit of {limit}");
+                assert_eq!(batches[0].num_rows(), 1);
+            }
+            Err(e) => {
+                assert!(!fits, "{e}");
+                assert!(e.to_string().contains("Resources exhausted"), "{e}");
+            }
+        }
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
 }

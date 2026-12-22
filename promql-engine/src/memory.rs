@@ -51,15 +51,17 @@ use datafusion::catalog::Session;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
-use promql_parser::ast::{LabelMatcher, SeriesDescription};
+use promql_model::histogram::FloatHistogram;
+use promql_parser::ast::{LabelMatcher, SequenceValue, SeriesDescription};
 
 use crate::error::{EngineError, SeriesError};
+use crate::histogram::HISTOGRAMS;
 use crate::matcher::{mask_all, CompiledMatcher};
 #[cfg(test)]
 use crate::series::decode;
 use crate::series::{
-    clip, drop_empty, drop_unused_labels, encode, label_names_of, sample_item, with_block, Block,
-    Series, LABELS, SAMPLES, SERIES_ID, TIMESTAMP,
+    clip, drop_empty, drop_unused_labels, encode, label_names_of, with_block, Block, Series,
+    LABELS, SAMPLES, SERIES_ID, TIMESTAMP,
 };
 use crate::source::{SelectHints, SeriesSource};
 
@@ -201,8 +203,7 @@ impl MemorySeriesSource {
     /// `load` does: value `i` sits at `i * interval` from the epoch, an
     /// omitted value (`_`) emits no sample, and `stale` is already a
     /// StaleNaN payload courtesy of the parser. A native-histogram point
-    /// (`{{...}}`) emits no sample either: the engine has no histogram
-    /// samples yet.
+    /// (`{{...}}`) is a histogram sample.
     ///
     /// The corpus repeats lines on purpose, so lines with equal labels
     /// merge, the later one winning any timestamp both define. That is
@@ -210,7 +211,8 @@ impl MemorySeriesSource {
     /// keeps [`encode`] from seeing one label set twice.
     pub fn from_descriptions(series: &[SeriesDescription], interval_secs: f64) -> Self {
         let interval_ms = (interval_secs * 1000.0).round() as i64;
-        let mut merged: BTreeMap<Vec<(&str, &str)>, BTreeMap<i64, f64>> = BTreeMap::new();
+        let mut merged: BTreeMap<Vec<(&str, &str)>, BTreeMap<i64, &SequenceValue>> =
+            BTreeMap::new();
         for sd in series {
             // The parser keeps a description's labels as written, a name
             // possibly repeated; sorted by name, the last value wins. The
@@ -232,19 +234,25 @@ impl MemorySeriesSource {
                 }
             }
             let samples = merged.entry(labels).or_default();
-            // A native histogram has no float to store until the engine
-            // carries histogram samples: skip it rather than store `value`,
-            // which is 0 for a histogram point.
-            let floats = sd.values.iter().enumerate();
-            for (i, v) in floats.filter(|(_, v)| !v.omitted && v.histogram.is_none()) {
-                samples.insert(i as i64 * interval_ms, v.value);
+            for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
+                samples.insert(i as i64 * interval_ms, v);
             }
         }
         let stored = merged
             .into_iter()
             .map(|(labels, samples)| {
-                let (timestamps, values) = samples.into_iter().unzip();
+                let mut histograms = Vec::new();
+                let (mut timestamps, mut values) = (Vec::new(), Vec::new());
+                for (t, v) in samples {
+                    if let Some(h) = &v.histogram {
+                        histograms.push((t, FloatHistogram::clone(h)));
+                    } else {
+                        timestamps.push(t);
+                        values.push(v.value);
+                    }
+                }
                 Series::new(&labels, timestamps, values)
+                    .and_then(|s| s.with_histograms(histograms))
                     .expect("a sorted map yields ascending timestamps and unique names")
             })
             .collect();
@@ -285,6 +293,7 @@ impl SeriesSource for MemorySeriesSource {
         let raw = add_ids(&self.batch, self.ids)?;
         let selected = filter_record_batch(&raw, &mask)?;
         let selected = drop_unused_labels(&selected).map_err(external)?;
+        let selected = drop_unused_histograms(selected)?;
 
         // Obligation 2, blocks: by default one over the whole window-end
         // domain, `[start_ms + window_ms, end_ms]`, its end exclusive.
@@ -327,6 +336,20 @@ impl SeriesSource for MemorySeriesSource {
             .collect::<Result<Vec<_>>>()?;
         Ok(MemorySourceConfig::try_new_exec(&partitions, schema, None)?)
     }
+}
+
+/// Without the `histograms` column if no selected series holds one: a
+/// selection declares the column only for histograms it hands over.
+fn drop_unused_histograms(batch: RecordBatch) -> Result<RecordBatch> {
+    let Ok(index) = batch.schema().index_of(HISTOGRAMS) else {
+        return Ok(batch);
+    };
+    let histograms = batch.column(index).as_list::<i32>();
+    if (0..batch.num_rows()).any(|row| histograms.value_length(row) > 0) {
+        return Ok(batch);
+    }
+    let rest: Vec<usize> = (0..batch.num_columns()).filter(|i| *i != index).collect();
+    Ok(batch.project(&rest)?)
 }
 
 /// Identity is assigned over the immutable stored rows, not the selected
@@ -453,73 +476,96 @@ fn slice_rows(batch: &RecordBatch, n: usize) -> Vec<RecordBatch> {
 /// so the result is what a chunked `SeriesSource` would hand over for the
 /// same selection.
 ///
-/// A label set's chunks are consecutive ranges of the samples child, and
-/// the label sets are too, so a batch of chunks is one slice of that child
+/// A label set's chunks are consecutive ranges of each sample list's child,
+/// and the label sets are too, so a batch of chunks is one slice of that child
 /// under new offsets: the samples are never copied, only the label rows.
 fn split_into_chunks(
     batch: &RecordBatch,
     chunk_ms: i64,
     rows_per_batch: usize,
 ) -> Result<Vec<RecordBatch>> {
-    let samples = batch
-        .column_by_name(SAMPLES)
-        .expect("canonical")
-        .as_list::<i32>();
-    let offsets = samples.value_offsets();
-    let timestamps = samples
-        .values()
-        .as_struct()
-        .column_by_name(TIMESTAMP)
-        .expect("canonical")
-        .as_primitive::<TimestampMillisecondType>()
-        .values();
+    let lists: Vec<(&str, &ListArray)> = [SAMPLES, HISTOGRAMS]
+        .into_iter()
+        .filter_map(|name| Some((name, batch.column_by_name(name)?.as_list::<i32>())))
+        .collect();
+    let timestamps_of = |list: &ListArray, row: usize| -> Vec<i64> {
+        list.value(row)
+            .as_struct()
+            .column_by_name(TIMESTAMP)
+            .expect("canonical")
+            .as_primitive::<TimestampMillisecondType>()
+            .values()
+            .to_vec()
+    };
 
-    // Chunk `c` is series `rows[c]`'s samples `bounds[c]..bounds[c + 1]`.
+    // Chunk `c` is series `rows[c]`'s entries `bounds[l][c]..bounds[l][c + 1]`
+    // of each list `l`.
     let mut rows: Vec<u32> = Vec::new();
-    let mut bounds: Vec<i32> = vec![offsets[0]];
+    let mut bounds: Vec<Vec<i32>> = lists
+        .iter()
+        .map(|(_, list)| vec![list.value_offsets()[0]])
+        .collect();
     for row in 0..batch.num_rows() {
-        let (mut start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-        if start == end {
-            rows.push(row as u32);
-            bounds.push(end as i32);
-        }
-        while start < end {
-            let mut next = start + 1;
-            while next < end && timestamps[next] - timestamps[start] <= chunk_ms {
+        let each: Vec<Vec<i64>> = lists
+            .iter()
+            .map(|(_, list)| timestamps_of(list, row))
+            .collect();
+        let mut timestamps = each.concat();
+        timestamps.sort_unstable();
+        let mut start = 0;
+        loop {
+            let mut next = (start + 1).min(timestamps.len());
+            while next < timestamps.len() && timestamps[next] - timestamps[start] <= chunk_ms {
                 next += 1;
             }
             rows.push(row as u32);
-            bounds.push(next as i32);
+            for (((_, list), ts), bounds) in lists.iter().zip(&each).zip(&mut bounds) {
+                let end = match timestamps[..next].last() {
+                    Some(last) => ts.partition_point(|t| t <= last),
+                    None => 0,
+                };
+                bounds.push(list.value_offsets()[row] + end as i32);
+            }
             start = next;
+            if start == timestamps.len() {
+                break;
+            }
         }
     }
 
     let mut out = Vec::new();
     for (k, rows) in rows.chunks(rows_per_batch).enumerate() {
-        let bounds = &bounds[k * rows_per_batch..=k * rows_per_batch + rows.len()];
-        let first = bounds[0];
-        let list = ListArray::new(
-            sample_item(),
-            OffsetBuffer::new(bounds.iter().map(|b| b - first).collect::<Vec<_>>().into()),
-            samples
-                .values()
-                .slice(first as usize, (bounds[rows.len()] - first) as usize),
-            None,
-        );
+        let chunks: Vec<(&str, ArrayRef)> = lists
+            .iter()
+            .zip(&bounds)
+            .map(|((name, list), bounds)| {
+                let bounds = &bounds[k * rows_per_batch..=k * rows_per_batch + rows.len()];
+                let first = bounds[0];
+                let DataType::List(item) = list.data_type() else {
+                    unreachable!("a list column")
+                };
+                let list = ListArray::new(
+                    Arc::clone(item),
+                    OffsetBuffer::new(bounds.iter().map(|b| b - first).collect::<Vec<_>>().into()),
+                    list.values()
+                        .slice(first as usize, (bounds[rows.len()] - first) as usize),
+                    None,
+                );
+                (*name, Arc::new(list) as ArrayRef)
+            })
+            .collect();
         let indices = UInt32Array::from(rows.to_vec());
-        let samples: ArrayRef = Arc::new(list);
         let columns = batch
             .schema()
             .fields()
             .iter()
             .zip(batch.columns())
-            .map(|(field, column)| {
-                if field.name() == SAMPLES {
-                    Ok(Arc::clone(&samples))
-                } else {
-                    take(column, &indices, None)
-                }
-            })
+            .map(
+                |(field, column)| match chunks.iter().find(|(name, _)| name == field.name()) {
+                    Some((_, list)) => Ok(Arc::clone(list)),
+                    None => take(column, &indices, None),
+                },
+            )
             .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
         out.push(RecordBatch::try_new(batch.schema(), columns)?);
     }
@@ -929,14 +975,30 @@ mod tests {
         assert_eq!(src.series()[0].values(), [1.0, 2.0, 3.0, 4.0]);
     }
 
-    /// A histogram point has `value` 0; storing it would invent a
-    /// float sample.
+    /// A histogram point has `value` 0; storing that would invent a float
+    /// sample.
     #[test]
-    fn a_histogram_point_emits_no_sample() {
-        let sd = promql_parser::parse_series_desc("foo 1 {{sum:5 count:2}} 3").unwrap();
-        let src = MemorySeriesSource::from_descriptions(&[sd], 1.0);
-        assert_eq!(src.series()[0].timestamps(), [0, 2000]);
-        assert_eq!(src.series()[0].values(), [1.0, 3.0]);
+    fn a_histogram_point_is_a_histogram_sample() {
+        // The second line's last two points replace the first line's, across
+        // the two kinds.
+        let load = [
+            "foo 1 {{sum:5 count:2}} 3 {{sum:6 count:3}}",
+            "foo _ _ {{sum:7 count:4}} 8",
+        ]
+        .map(|l| promql_parser::parse_series_desc(l).unwrap());
+        let src = MemorySeriesSource::from_descriptions(&load, 1.0);
+        let all = src.series();
+        let [series] = &all[..] else {
+            panic!("one series");
+        };
+        assert_eq!(series.timestamps(), [0, 3000]);
+        assert_eq!(series.values(), [1.0, 8.0]);
+        let sums: Vec<_> = series
+            .histograms()
+            .iter()
+            .map(|(t, h)| (*t, h.sum))
+            .collect();
+        assert_eq!(sums, [(1000, 5.0), (2000, 7.0)]);
     }
 
     /// `parse_series_desc` already retains only non-empty-valued matchers

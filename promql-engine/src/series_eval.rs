@@ -21,11 +21,31 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 
 use crate::buffer::Kernel;
+use crate::histogram::HISTOGRAMS;
 use crate::params::Params;
+use crate::selector::Pick;
 use crate::series::{BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
 
 pub(crate) mod exec;
 mod state;
+
+/// The columns evaluation answers with, given whether its input carries
+/// `histograms`. A kernel that cannot read them must not be planned over
+/// them: it would answer from the floats alone.
+pub(crate) fn evaluated_columns(kernel: Kernel, histograms: bool) -> Result<Vec<&'static str>> {
+    let mut columns = vec![LABELS, SAMPLES, BLOCK_START, BLOCK_END];
+    if histograms {
+        match kernel {
+            Kernel::Selector(Pick::Value) => columns.push(HISTOGRAMS),
+            // The time of a sample is a float, whatever the sample is.
+            Kernel::Selector(Pick::Timestamp) => {}
+            Kernel::Range(op) => {
+                return internal_err!("{op:?} planned over native histograms, which it cannot read")
+            }
+        }
+    }
+    Ok(columns)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SeriesEval {
@@ -52,7 +72,11 @@ impl SeriesEval {
         // Bind by name, retaining field and schema metadata but not raw
         // identity uniqueness. Physical construction binds the ID type.
         input.schema().field_with_unqualified_name(SERIES_ID)?;
-        let fields = [LABELS, SAMPLES, BLOCK_START, BLOCK_END]
+        let histograms = input
+            .schema()
+            .index_of_column_by_name(None, HISTOGRAMS)
+            .is_some();
+        let fields = evaluated_columns(kernel, histograms)?
             .into_iter()
             .map(|name| input.schema().field_with_unqualified_name(name).cloned())
             .collect::<Result<Vec<_>>>()?;
@@ -109,10 +133,11 @@ impl UserDefinedLogicalNodeCore for SeriesEval {
         // Samples-only output still needs full raw identity, samples and
         // blocks. Speculative extracted columns are not output aliases.
         let schema = self.input.schema();
-        let columns = [LABELS, SAMPLES, BLOCK_START, BLOCK_END, SERIES_ID]
+        let mut columns = [LABELS, SAMPLES, BLOCK_START, BLOCK_END, SERIES_ID]
             .into_iter()
             .map(|name| schema.index_of_column_by_name(None, name))
             .collect::<Option<Vec<_>>>()?;
+        columns.extend(schema.index_of_column_by_name(None, HISTOGRAMS));
         Some(vec![columns])
     }
     // Default predicate/limit behavior prevents pushdown through evaluation:

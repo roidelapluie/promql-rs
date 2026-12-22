@@ -13,6 +13,12 @@
 //! with their destination at reservation checkpoints. Native Arrow estimates
 //! charge the pending raw batch and canonical output independently; these
 //! estimates are not RSS or bounds on opaque allocation owners.
+//!
+//! Over a source that carries `histograms`, a row's two sample lists are
+//! merged by timestamp and the selector walks [`Payload`] indexes in place of
+//! values: it copies what it picks, so the kernel and the float path are the
+//! same with or without histograms. The payloads of one series in one block
+//! stay in memory, charged, until that series closes.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -52,16 +58,24 @@ use datafusion::physical_plan::{
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
 };
 use futures::{Stream, StreamExt};
+use promql_model::histogram::FloatHistogram;
 
-use super::state;
+use super::{evaluated_columns, state};
 use crate::buffer::{EvalContext, Kernel, PushCursor, WorkBudget};
+use crate::error::{EngineError, SeriesError};
+use crate::histogram::{self, histograms_at, HistogramsBuilder, HISTOGRAMS};
 use crate::params::Params;
+use crate::selector::{is_stale, Pick, STALE_NAN_BITS};
 use crate::series::{
     self, Block, SamplesBuilder, BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID,
 };
 
 const BATCH_SAMPLES: usize = 1 << 20;
 const INPUT_ROWS: usize = 8192;
+/// Histogram output that ends a batch: a sample can hold thousands of
+/// buckets, so the sample limit alone bounds neither the memory nor the
+/// `i32` offsets of the bucket lists.
+const BATCH_HISTOGRAM_BYTES: usize = 64 << 20;
 // Shared by ingestion, sample-edge movement, sweep pops, and remaining steps.
 // Row caps alone cannot make one large raw row or EOF close cooperative.
 const WORK_UNITS: usize = 32_768;
@@ -86,7 +100,8 @@ impl SeriesEvalExec {
         grid: Params,
     ) -> Result<Self> {
         let input_schema = input.schema();
-        let fields = [LABELS, SAMPLES, BLOCK_START, BLOCK_END]
+        let histograms = input_schema.index_of(HISTOGRAMS).is_ok();
+        let fields = evaluated_columns(kernel, histograms)?
             .into_iter()
             .map(|name| input_schema.field_with_name(name).cloned().map(Arc::new))
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -109,15 +124,15 @@ impl SeriesEvalExec {
             EmissionType::Both,
             input.properties().boundedness,
         )
-        .with_scheduling_type(SchedulingType::Cooperative)
-        .into();
+        .with_scheduling_type(SchedulingType::Cooperative);
+        let projection = (0..properties.eq_properties.schema().fields().len()).collect();
         Ok(Self {
             input,
-            properties,
+            properties: Arc::new(properties),
             grid,
             kernel,
             metrics: ExecutionPlanMetricsSet::new(),
-            projection: vec![0, 1, 2, 3],
+            projection,
         })
     }
 
@@ -285,6 +300,8 @@ impl ExecutionPlan for SeriesEvalExec {
         };
         Ok(Box::pin(cooperative(SeriesStream {
             input: Some(input),
+            histograms: schema.index_of(HISTOGRAMS).is_ok(),
+            merged: None,
             schema: self.schema(),
             fields: fields.clone(),
             sample_item: sample_item.clone(),
@@ -390,8 +407,19 @@ fn project_raw_input(
             retained
         }
     };
-    let required = [LABELS, SAMPLES, BLOCK_START, BLOCK_END, SERIES_ID];
-    if retained.len() == fields.len() && schema.fields().len() == required.len() {
+    let required = [
+        LABELS,
+        SAMPLES,
+        BLOCK_START,
+        BLOCK_END,
+        SERIES_ID,
+        HISTOGRAMS,
+    ];
+    let all_required = schema
+        .fields()
+        .iter()
+        .all(|f| required.contains(&f.name().as_str()));
+    if retained.len() == fields.len() && all_required {
         return Ok(None);
     }
     let mut raw = Vec::with_capacity(required.len());
@@ -486,8 +514,23 @@ impl SeriesId {
     }
 }
 
+/// A sample the selector may pick, of either kind.
+enum Payload {
+    Float(f64),
+    Histogram(FloatHistogram),
+}
+
+/// What the selector walks in place of a payload: its index, which is a
+/// small integer and so never the bits of a stale marker, or the marker.
+fn payload_tag(index: usize, stale: bool) -> f64 {
+    f64::from_bits(if stale { STALE_NAN_BITS } else { index as u64 })
+}
+
 struct CurrentSeries {
     id: SeriesId,
+    /// Indexed by [`payload_tag`]; empty for a source without histograms.
+    payloads: Vec<Payload>,
+    payload_bytes: usize,
     fold: state::SeriesFold,
     labels: Option<Vec<String>>,
     label_bytes: usize,
@@ -498,6 +541,10 @@ impl CurrentSeries {
         self.id
             .heap_size()
             .checked_add(self.label_bytes)
+            .and_then(|bytes| bytes.checked_add(self.payload_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(self.payloads.capacity() * std::mem::size_of::<Payload>())
+            })
             .and_then(|bytes| bytes.checked_add(self.fold.heap_size()))
             .ok_or_else(charge_overflow)
     }
@@ -514,14 +561,16 @@ struct Output {
     bounds: Block,
     samples: SamplesBuilder,
     sample_count: usize,
+    histograms: Option<HistogramsBuilder>,
     labels: Option<Vec<StringViewBuilder>>,
 }
 impl Output {
-    fn new(bounds: Block, fields: &Fields, needs_labels: bool) -> Self {
+    fn new(bounds: Block, fields: &Fields, needs_labels: bool, histograms: bool) -> Self {
         Self {
             bounds,
             samples: SamplesBuilder::default(),
             sample_count: 0,
+            histograms: histograms.then(HistogramsBuilder::default),
             labels: needs_labels.then(|| {
                 fields
                     .iter()
@@ -544,11 +593,19 @@ impl Output {
         })?;
         (self.samples.size() - std::mem::size_of::<SamplesBuilder>())
             .checked_add(labels)
+            .and_then(|bytes| bytes.checked_add(self.histogram_bytes()))
             .ok_or_else(charge_overflow)
     }
     fn rows(&self) -> usize {
         self.samples.rows()
     }
+    fn histogram_bytes(&self) -> usize {
+        self.histograms.as_ref().map_or(0, HistogramsBuilder::size)
+    }
+}
+
+fn external(e: SeriesError) -> datafusion::error::DataFusionError {
+    datafusion::error::DataFusionError::External(Box::new(EngineError::from(e)))
 }
 
 fn charge_overflow() -> datafusion::error::DataFusionError {
@@ -584,6 +641,11 @@ fn samples_with_declared_fields(samples: ListArray, item: &FieldRef) -> Result<L
 
 struct SeriesStream {
     input: Option<SendableRecordBatchStream>,
+    /// Whether the input carries `histograms`.
+    histograms: bool,
+    /// The raw row being pushed with both its sample lists merged, kept
+    /// while the push is suspended: timestamps and payload tags.
+    merged: Option<(Vec<i64>, Vec<f64>)>,
     schema: SchemaRef,
     fields: Fields,
     sample_item: FieldRef,
@@ -611,6 +673,10 @@ impl SeriesStream {
         let output = self.output.as_ref().map_or(Ok(0), Output::size)?;
         std::mem::size_of::<Self>()
             .checked_add(self.input_bytes)
+            .and_then(|bytes| {
+                let merged = self.merged.as_ref();
+                bytes.checked_add(merged.map_or(0, |(ts, _)| ts.capacity() * 16))
+            })
             .and_then(|bytes| bytes.checked_add(current))
             .and_then(|bytes| bytes.checked_add(output))
             .ok_or_else(charge_overflow)
@@ -628,6 +694,7 @@ impl SeriesStream {
     fn release(&mut self) {
         self.input = None;
         self.pending = None;
+        self.merged = None;
         self.push_cursor = PushCursor::default();
         self.input_bytes = 0;
         self.current = None;
@@ -688,11 +755,23 @@ impl SeriesStream {
                 self.block.as_ref().expect("open block").bounds,
                 &self.fields,
                 self.needs_labels(),
+                self.histograms && self.kernel == Kernel::Selector(Pick::Value),
             ));
         }
         let output = self.output.as_mut().expect("output builders");
         let current = self.current.as_ref().expect("sealed series");
-        current.fold.out.append_to(&mut output.samples);
+        if let Some(histograms) = &mut output.histograms {
+            current
+                .fold
+                .out
+                .for_each(|t, tag| match &current.payloads[tag.to_bits() as usize] {
+                    Payload::Float(v) => output.samples.push(t, *v),
+                    Payload::Histogram(h) => histograms.push(t, h),
+                });
+            histograms.finish_row();
+        } else {
+            current.fold.out.append_to(&mut output.samples);
+        }
         output.samples.finish_row();
         output.sample_count = total;
         if let Some(builders) = &mut output.labels {
@@ -707,9 +786,47 @@ impl SeriesStream {
         self.charge(0)?;
         self.current = None;
         let output = self.output.as_ref().expect("finished output row");
-        self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
+        self.output_ready = output.rows() >= self.batch_size
+            || total >= BATCH_SAMPLES
+            || output.histogram_bytes() >= BATCH_HISTOGRAM_BYTES;
         self.charge(0)?;
         Ok(true)
+    }
+
+    /// Merge both sample lists of `row` by timestamp. For the selector's own
+    /// value the samples join the open series' payloads and the merged row
+    /// holds their tags; `timestamp()` needs only to know what is stale.
+    fn merge_row(
+        &mut self,
+        ts: &[i64],
+        vs: &[f64],
+        histograms: Vec<(i64, FloatHistogram)>,
+    ) -> (Vec<i64>, Vec<f64>) {
+        let keep = self.kernel == Kernel::Selector(Pick::Value);
+        let current = self.current.as_mut().expect("open series");
+        let len = ts.len() + histograms.len();
+        let mut merged = (Vec::with_capacity(len), Vec::with_capacity(len));
+        let mut push = |t: i64, stale: bool, payload: Payload| {
+            merged.0.push(t);
+            merged.1.push(payload_tag(current.payloads.len(), stale));
+            if keep && !stale {
+                if let Payload::Histogram(h) = &payload {
+                    current.payload_bytes += histogram::heap_size(h);
+                }
+                current.payloads.push(payload);
+            }
+        };
+        let mut floats = ts.iter().copied().zip(vs.iter().copied()).peekable();
+        for (t, h) in histograms {
+            while let Some((t, v)) = floats.next_if(|(float_t, _)| *float_t <= t) {
+                push(t, is_stale(v), Payload::Float(v));
+            }
+            push(t, is_stale(h.sum), Payload::Histogram(h));
+        }
+        for (t, v) in floats {
+            push(t, is_stale(v), Payload::Float(v));
+        }
+        merged
     }
 
     #[cfg(test)]
@@ -729,6 +846,7 @@ impl SeriesStream {
             .as_list::<i32>();
         let (ts, vs) = series::sample_slices(samples.values().as_struct());
         let offsets = samples.value_offsets();
+        let histograms = batch.column_by_name(HISTOGRAMS);
         let starts = batch
             .column_by_name(BLOCK_START)
             .expect("bound source column")
@@ -787,6 +905,8 @@ impl SeriesStream {
                     .map_or(Ok(0), state::label_values_heap_size)?;
                 self.current = Some(CurrentSeries {
                     id: SeriesId::copy(ids, row),
+                    payloads: Vec::new(),
+                    payload_bytes: 0,
                     fold: state::SeriesFold::new(&self.block.as_ref().expect("open block").context),
                     labels,
                     label_bytes,
@@ -794,7 +914,34 @@ impl SeriesStream {
                 });
             }
             let (a, b) = (offsets[row] as usize, offsets[row + 1] as usize);
-            if a != b && !samples.is_null(row) {
+            if let Some(histograms) = histograms {
+                let merged = match self.merged.take() {
+                    Some(merged) => merged,
+                    None => {
+                        let histograms = histograms_at(histograms, row).map_err(external)?;
+                        let b = if samples.is_null(row) { a } else { b };
+                        self.merge_row(&ts[a..b], &vs[a..b], histograms)
+                    }
+                };
+                let finished = merged.0.is_empty()
+                    || self
+                        .current
+                        .as_mut()
+                        .expect("open series")
+                        .fold
+                        .push_budgeted(
+                            &self.block.as_ref().expect("open block").context,
+                            &merged.0,
+                            &merged.1,
+                            &mut self.push_cursor,
+                            budget,
+                        );
+                if !finished {
+                    self.merged = Some(merged);
+                    self.charge(0)?;
+                    return Ok(row);
+                }
+            } else if a != b && !samples.is_null(row) {
                 let finished = self
                     .current
                     .as_mut()
@@ -840,21 +987,27 @@ impl SeriesStream {
         } else {
             None
         };
+        let histograms = output
+            .histograms
+            .as_mut()
+            .map(|builder| Arc::new(std::mem::take(builder).finish()) as ArrayRef);
         // Canonical locals stay live even when projected away.
-        let live = [
-            samples.as_ref(),
-            start.as_ref(),
-            end.as_ref(),
-            labels.as_deref().unwrap_or(samples.as_ref()),
+        let canonical = [
+            labels.as_ref(),
+            Some(&samples),
+            Some(&start),
+            Some(&end),
+            histograms.as_ref(),
         ];
-        let live = &live[..if labels.is_some() { 4 } else { 3 }];
-        let output_bytes = live.iter().try_fold(0usize, |bytes, array| {
-            bytes
-                .checked_add(array.get_array_memory_size())
-                .ok_or_else(charge_overflow)
-        })?;
+        let output_bytes = canonical
+            .iter()
+            .flatten()
+            .try_fold(0usize, |bytes, array| {
+                bytes
+                    .checked_add(array.get_array_memory_size())
+                    .ok_or_else(charge_overflow)
+            })?;
         self.charge(output_bytes)?;
-        let canonical = [labels.as_ref(), Some(&samples), Some(&start), Some(&end)];
         let columns = self
             .projection
             .iter()
@@ -869,6 +1022,7 @@ impl SeriesStream {
         drop(samples);
         drop(start);
         drop(end);
+        drop(histograms);
         self.output = None;
         self.output_ready = false;
         if self.input.is_none() && self.current.is_none() && self.pending.is_none() {
