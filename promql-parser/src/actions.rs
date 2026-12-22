@@ -1387,8 +1387,7 @@ fn go_parse_int_base0(s: &str) -> Option<i64> {
     }
 }
 
-/// Go's `strconv.ParseFloat(s, 64)`; `None` for its syntax and range errors,
-/// and for hexadecimal floats, which it reads.
+/// Go's `strconv.ParseFloat(s, 64)`; `None` for its syntax and range errors.
 pub fn go_parse_float(s: &str) -> Option<f64> {
     let (negative, body) = split_sign(s);
     let signed = |v: f64| if negative { -v } else { v };
@@ -1401,10 +1400,14 @@ pub fn go_parse_float(s: &str) -> Option<f64> {
     if lower == "nan" {
         return (body.len() == s.len()).then_some(f64::NAN);
     }
-    // A hex float needs a `p` exponent, which neither lexer produces;
-    // plain hex has already gone through `ParseInt`.
-    if lower.starts_with("0x") || body.starts_with(['+', '-']) {
+    if body.starts_with(['+', '-']) {
         return None;
+    }
+    if let Some(hex) = lower.strip_prefix("0x") {
+        if hex.contains('_') && !go_underscore_ok(s) {
+            return None;
+        }
+        return parse_hex_float(&hex.replace('_', "")).map(signed);
     }
     if !body
         .bytes()
@@ -1419,6 +1422,64 @@ pub fn go_parse_float(s: &str) -> Option<f64> {
     // Go reports overflow as `ErrRange` where Rust saturates to infinity;
     // underflow to zero is not an error in either.
     v.is_finite().then(|| signed(v))
+}
+
+/// The hexadecimal floats of `strconv.ParseFloat` after their `0x`, in lower
+/// case: `1.8p-3`, the exponent being required. Rounds to nearest even once,
+/// subnormals included.
+fn parse_hex_float(s: &str) -> Option<f64> {
+    let (digits, exponent) = s.split_once('p')?;
+    let (negative, exponent) = split_sign(exponent);
+    if exponent.is_empty() || !exponent.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // Far past any `f64` either way, and far from overflowing the sums below.
+    let exponent = exponent.parse::<i64>().map_or(1 << 40, |e| e.min(1 << 40));
+    let mut e = if negative { -exponent } else { exponent };
+
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let mut mantissa: u64 = 0;
+    for (i, c) in int.chars().chain(frac.chars()).enumerate() {
+        let d = u64::from(c.to_digit(16)?);
+        let fractional = i >= int.len();
+        if mantissa >> 60 == 0 {
+            mantissa = mantissa << 4 | d;
+            e -= if fractional { 4 } else { 0 };
+        } else {
+            // No room: all that matters is whether anything was cut off.
+            mantissa |= u64::from(d != 0);
+            e += if fractional { 0 } else { 4 };
+        }
+    }
+    if mantissa == 0 {
+        return Some(0.0);
+    }
+    let shift = mantissa.leading_zeros();
+    let mantissa = u128::from(mantissa << shift);
+    // The exponent of the leading bit.
+    let top = e - i64::from(shift) + 63;
+    if top > 1023 {
+        return None;
+    }
+    // The exponent of the last bit an `f64` of this size has.
+    let last = (top - 52).max(-1074);
+    let cut = last - (top - 63);
+    if cut > 64 {
+        return Some(0.0);
+    }
+    let kept = mantissa >> cut;
+    let (rest, half) = (mantissa & ((1 << cut) - 1), 1 << (cut - 1));
+    let up = rest > half || rest == half && kept & 1 == 1;
+    let unit = f64::from_bits(if last >= -1022 {
+        ((last + 1023) as u64) << 52
+    } else {
+        1 << (last + 1074)
+    });
+    let v = (kept + u128::from(up)) as f64 * unit;
+    v.is_finite().then_some(v)
 }
 
 /// Go's `strconv.underscoreOK`: `_` only between digits, or between a
@@ -1560,6 +1621,32 @@ fn go_rune(character: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bits are what Go answers.
+    #[test]
+    fn hexadecimal_floats_round_as_go_does() {
+        for (s, want) in [
+            ("0x1p0", Some(0x3ff0000000000000)),
+            ("-0x1.8p-3", Some(0xbfc8000000000000)),
+            ("0X.8P1", Some(0x3ff0000000000000)),
+            ("0x1_0p0", Some(0x4030000000000000)),
+            // Ties to even, subnormals, and digits past the 64th bit.
+            ("0x1.fffffffffffff8p0", Some(0x4000000000000000)),
+            ("0x1p-1074", Some(1)),
+            ("0x1p-1075", Some(0)),
+            ("0x1.8p-1074", Some(2)),
+            ("0x10000000000000801p0", Some(0x43f0000000000001)),
+            ("0x1p-99999999999999999999", Some(0)),
+            ("0x1.ffffffffffffffp1023", None),
+            ("0x1p1024", None),
+            ("0x1", None),
+            ("0xp1", None),
+            ("0x1p", None),
+            ("0x1p+-1", None),
+        ] {
+            assert_eq!(go_parse_float(s).map(f64::to_bits), want, "{s}");
+        }
+    }
 
     /// Go's `strconv.Unquote`: `\x` and octal are bytes, `\u` and `\U`
     /// are code points, and bytes that are not UTF-8 have no `String`.

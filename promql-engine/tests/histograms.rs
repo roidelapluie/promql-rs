@@ -324,7 +324,7 @@ fn buckets_source() -> MemorySeriesSource {
         r#"h{pod="classic", le="NaN"} 1x9"#.to_string(),
     ];
     for (pod, k) in [("both", 1), ("classic", 1), ("other", 3)] {
-        for (le, count) in [("1", 2), ("2", 4), ("4", 6), ("+Inf", 8)] {
+        for (le, count) in [("0x1p0", 2), ("2", 4), ("4", 6), ("+Inf", 8)] {
             let n = count * k;
             lines.push(format!(r#"h{{pod="{pod}", le="{le}"}} {n}+{n}x9"#));
         }
@@ -361,6 +361,8 @@ fn bucket_functions_answer_alike_for_every_layout() {
         // (1, 2], on a logarithmic scale.
         ("histogram_quantile(0.5, h)", 2.0, 2f64.sqrt()),
         ("histogram_fraction(0, 2, h)", 0.5, 4.0 / 6.0),
+        // Reads the bucket whose bound is spelled in hexadecimal.
+        ("histogram_fraction(0, 1, h)", 0.25, 2.0 / 6.0),
     ];
     for (query, classic, native) in cases {
         let want = [

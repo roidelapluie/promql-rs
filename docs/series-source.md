@@ -134,9 +134,9 @@ identity ascend by their earliest timestamp across both lists, and overlap is
 decided across both: a timestamp an earlier chunk has passed is skipped whatever
 its sample type. A stale marker is a
 histogram whose `sum` is StaleNaN. A selection of floats alone must not declare
-the column. An instant selector and `timestamp()` over one read it. No other
-operator does yet, so planning one over such a selection fails rather than
-answering from the floats alone.
+the column. An instant selector, `timestamp()` over one and the `histogram_*`
+functions read it. No other operator does yet, so planning one over such a
+selection fails rather than answering from the floats alone.
 
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the

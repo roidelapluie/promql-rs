@@ -47,10 +47,7 @@ pub(crate) fn bucket_quantile(q: f64, buckets: &mut Vec<Bucket>) -> f64 {
         return f64::NAN;
     }
     let mut rank = q * last.count;
-    // Not `partition_point(|b| b.count < rank)`: Go searches for the first
-    // `count >= rank`, which a NaN count answers differently.
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    let b = explicit.partition_point(|b| !(b.count >= rank));
+    let b = go_search(explicit.len(), |i| explicit[i].count >= rank);
     if b == explicit.len() {
         return explicit[b - 1].upper_bound;
     }
@@ -66,6 +63,22 @@ pub(crate) fn bucket_quantile(q: f64, buckets: &mut Vec<Bucket>) -> f64 {
         rank -= explicit[b - 1].count;
     }
     start + (end - start) * (rank / count)
+}
+
+/// Go's `sort.Search`: the smallest index in `0..n` for which `found` holds.
+/// A NaN count can make it hold for an index and not for a later one. Then
+/// the answer depends on the indices looked at, so they are Go's.
+fn go_search(n: usize, found: impl Fn(usize) -> bool) -> usize {
+    let (mut i, mut j) = (0, n);
+    while i < j {
+        let h = (i + j) / 2;
+        if found(h) {
+            j = h;
+        } else {
+            i = h + 1;
+        }
+    }
+    i
 }
 
 /// Port of upstream `BucketFraction`. The buckets come sorted by upper bound,
@@ -419,6 +432,20 @@ mod tests {
             bucket_fraction(0.0, 1.0, &mut buckets(&[(1., 1.), (INF, 4.)])),
             0.25
         );
+    }
+
+    /// The value is what Prometheus answers.
+    #[test]
+    fn a_nan_count_is_searched_past_as_go_does() {
+        let of = [
+            (1., 0.),
+            (2., 0.),
+            (3., 0.),
+            (4., 8.),
+            (5., f64::NAN),
+            (INF, 10.),
+        ];
+        assert_eq!(bucket_quantile(0.5, &mut buckets(&of)), 5.0);
     }
 
     #[test]

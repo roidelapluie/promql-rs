@@ -514,6 +514,8 @@ fn split_into_chunks(
         })
         .collect();
 
+    // A chunk holds its first sample whatever the span.
+    let chunk_ms = chunk_ms.max(0);
     // Chunk `c` is series `rows[c]`'s entries `bounds[l][c]..bounds[l][c + 1]`
     // of each list `l`.
     let mut rows: Vec<u32> = Vec::new();
@@ -667,6 +669,20 @@ mod tests {
                 .to_vec(),
             other => panic!("unexpected ID type {other}"),
         }
+    }
+
+    /// The builder takes any span, and a chunk cannot hold less than a sample.
+    #[test]
+    fn a_negative_chunk_span_is_a_sample_a_chunk() {
+        let sd = promql_parser::parse_series_desc("foo 1 {{sum:5 count:2}} 3").unwrap();
+        let series = MemorySeriesSource::from_descriptions(&[sd], 1.0).series();
+        let block = Block {
+            start_ms: 0,
+            end_ms: 2000,
+        };
+        let batch = encode(&["__name__".into()], &series, block).unwrap();
+        let chunks = split_into_chunks(&batch, -1, 10).unwrap();
+        assert_eq!(chunks.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     }
 
     #[test]

@@ -129,8 +129,8 @@ pub fn derive(series: &[&SeriesDescription]) -> Result<Vec<SeriesDescription>, S
         let le = match suffix {
             Suffix::Bucket => {
                 let le = le.ok_or("a _bucket series without an `le` label")?;
-                match le.parse::<f64>() {
-                    Ok(le) if !le.is_nan() => Some(le),
+                match promql_parser::go_parse_float(le) {
+                    Some(le) if !le.is_nan() => Some(le),
                     _ => continue,
                 }
             }
