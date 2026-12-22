@@ -173,9 +173,8 @@ pub struct Eval {
     pub range_vector: Option<Range>,
     pub expect: Expect,
     pub expected: Expected,
-    /// Expected rows this parser cannot read — native-histogram
-    /// descriptors, at time of writing, which appear in expected
-    /// results just as they do in load lines.
+    /// Expected rows this parser cannot read, for one of the reasons
+    /// [`Unsupported`] lists.
     ///
     /// Recorded rather than raised, and recorded rather than dropped:
     /// an eval whose expectation we can only half-read must be skipped,
@@ -484,7 +483,7 @@ fn parse_eval(file: &str, lines: &[&str], i: usize) -> Result<(usize, Eval), Err
         // that `ordered` positions stay faithful to the source text.
         pos += 1;
 
-        let Some(desc) = parse_float_series(row) else {
+        let Some(desc) = parse_series(row) else {
             // A known gap is not a broken corpus. Anything else is a
             // parser bug worth seeing, so `Unsupported::of` keeps the
             // two apart.
@@ -635,8 +634,8 @@ pub struct LoadBlock {
     /// The sample interval from the directive line, in seconds.
     pub interval_secs: f64,
     /// Whether the directive was `load_with_nhcb` rather than `load`.
-    /// Upstream derives classic-histogram buckets from those, so the
-    /// distinction is recorded now and acted on when histograms land.
+    /// Upstream also stores the native histograms those classic ones
+    /// convert to, see [`super::nhcb`].
     pub with_nhcb: bool,
     /// One entry per series line, in source order.
     pub series: Vec<SeriesLine>,
@@ -682,10 +681,6 @@ pub struct UnsupportedLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A `{{schema:1 ...}}` native-histogram descriptor. The parser
-    /// reads them, but the engine has no histogram samples yet, so
-    /// [`parse_float_series`] keeps them out.
-    NativeHistogram,
     /// A series carrying start timestamps, `name{…}@st` followed by
     /// per-sample start offsets (`start_timestamps.test`). Upstream's
     /// `parseSeries` reads the suffix; `parse_series_desc` has no rule
@@ -717,9 +712,7 @@ impl Unsupported {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
         };
-        if line.contains("{{") {
-            Unsupported::NativeHistogram
-        } else if pat_start_timestamp().is_match(line) {
+        if pat_start_timestamp().is_match(line) {
             Unsupported::StartTimestamp
         } else if pat_unquoted_name()
             .find(line)
@@ -735,20 +728,14 @@ impl Unsupported {
     }
 }
 
-/// Parse a series line the engine can load: one without native
-/// histograms. A line holding a `{{...}}` point would otherwise reach
-/// the loader, which reads only `value` and would store `0` in its
-/// place.
-fn parse_float_series(line: &str) -> Option<promql_parser::SeriesDescription> {
-    promql_parser::parse_series_desc(line)
-        .ok()
-        .filter(|sd| sd.values.iter().all(|v| v.histogram.is_none()))
+fn parse_series(line: &str) -> Option<promql_parser::SeriesDescription> {
+    promql_parser::parse_series_desc(line).ok()
 }
 
 /// Split a load block into its directive and its series lines.
 ///
-/// A line that fails to parse is recorded rather than raised: a native
-/// histogram is a known gap, not a broken corpus. [`Unsupported::of`]
+/// A line that fails to parse is recorded rather than raised: a start
+/// timestamp is a known gap, not a broken corpus. [`Unsupported::of`]
 /// tells the known gaps from a [`Unsupported::ParseError`].
 fn parse_load_block(file: &str, line: usize, raw: &str) -> Result<LoadBlock, Error> {
     let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -770,7 +757,7 @@ fn parse_load_block(file: &str, line: usize, raw: &str) -> Result<LoadBlock, Err
         })?;
 
     let series = lines
-        .map(|l| match parse_float_series(l) {
+        .map(|l| match parse_series(l) {
             Some(sd) => SeriesLine::Parsed(sd),
             None => SeriesLine::Unsupported(UnsupportedLine {
                 text: l.to_string(),
@@ -788,25 +775,13 @@ fn parse_load_block(file: &str, line: usize, raw: &str) -> Result<LoadBlock, Err
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_float_series, Unsupported};
-
-    /// The parser reads native histograms, but the loader stores only
-    /// floats: a histogram line must stay a known gap.
-    #[test]
-    fn histogram_lines_stay_out_of_the_loader() {
-        assert!(promql_parser::parse_series_desc("{} {{schema:1 sum:5 count:4}}").is_ok());
-        assert!(parse_float_series("{} {{schema:1 sum:5 count:4}}").is_none());
-        assert!(parse_float_series("m 1 {{sum:2}}").is_none());
-        assert!(parse_float_series("m 1 2").is_some());
-    }
+    use super::Unsupported;
 
     #[test]
     fn unreadable_lines_are_filed_under_their_gap() {
         let cases = [
-            (
-                "{} {{schema:1 sum:5 count:4}}",
-                Unsupported::NativeHistogram,
-            ),
+            // Histograms are readable; a reject there is a bug.
+            ("{} {{schema:1 sum:5 coun:4}}", Unsupported::ParseError),
             (
                 r#"cumulative{type="st"}@st _ _ -1m-1mx2"#,
                 Unsupported::StartTimestamp,

@@ -172,11 +172,11 @@ fn expect_assertions_are_recorded() {
 
 /// Every row the series parser rejects is a known gap, and each gap
 /// stays in the files that need it. Native histograms turn up on both
-/// sides, in `load` lines and in expected results, so both are counted.
+/// sides, in `load` lines and in expected results, and are read on both.
 /// A [`script::Unsupported::ParseError`] anywhere is a parser bug.
 #[test]
 fn every_unreadable_row_is_a_known_gap() {
-    use script::Unsupported::{NativeHistogram, ParseError, StartTimestamp, UnquotedUtf8Name};
+    use script::Unsupported::{ParseError, StartTimestamp, UnquotedUtf8Name};
 
     let scripts = corpus();
     let mut histograms_in_loads = 0;
@@ -185,19 +185,32 @@ fn every_unreadable_row_is_a_known_gap() {
 
     for s in scripts {
         let allowed = |reason| match reason {
-            NativeHistogram => true,
             StartTimestamp => s.name == "start_timestamps",
             UnquotedUtf8Name => s.name == "unquoted_utf8_names",
             ParseError => false,
         };
+        let has_histogram =
+            |sd: &promql_parser::SeriesDescription| sd.values.iter().any(|v| v.histogram.is_some());
+        histograms_in_loads += s
+            .loads()
+            .flat_map(|l| l.block.parsed())
+            .filter(|sd| has_histogram(sd))
+            .count();
+        histograms_in_expectations += s
+            .evals()
+            .filter_map(|e| match &e.expected {
+                script::Expected::Series(rows) => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .filter(|row| has_histogram(&row.desc))
+            .count();
         for u in s.loads().flat_map(|l| l.block.unsupported()) {
-            histograms_in_loads += usize::from(u.reason == NativeHistogram);
             if !allowed(u.reason) {
                 misplaced.push((s.name.clone(), u.reason, u.text.clone()));
             }
         }
         for u in s.evals().flat_map(|e| &e.unsupported) {
-            histograms_in_expectations += usize::from(u.reason == NativeHistogram);
             if !allowed(u.reason) {
                 misplaced.push((s.name.clone(), u.reason, u.text.clone()));
             }
@@ -206,11 +219,11 @@ fn every_unreadable_row_is_a_known_gap() {
 
     assert!(
         histograms_in_loads > 0,
-        "native-histogram load lines should be recorded"
+        "native-histogram load lines should be read"
     );
     assert!(
         histograms_in_expectations > 0,
-        "native-histogram expected rows should be recorded"
+        "native-histogram expected rows should be read"
     );
     assert!(
         misplaced.is_empty(),

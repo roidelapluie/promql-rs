@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use promql_model::histogram::FloatHistogram;
 use promql_parser::SeriesDescription;
 
 /// A label set. `BTreeMap` because comparison must be order-insensitive
@@ -22,23 +23,30 @@ pub struct Point {
     pub v: f64,
 }
 
-/// One matrix row.
+/// One native-histogram sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistogramPoint {
+    pub t: i64,
+    pub h: FloatHistogram,
+}
+
+/// One matrix row. A timestamp is in one of the two lists, as in
+/// `promql.Series`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Series {
     pub labels: Labels,
     pub floats: Vec<Point>,
-    /// Native-histogram points, which the protocol does not encode yet.
-    /// Non-zero means the case is out of reach rather than mismatched.
-    pub histograms: usize,
+    pub histograms: Vec<HistogramPoint>,
 }
 
-/// One vector element.
+/// One vector element: a native histogram if `h` is set, as in
+/// `promql.Sample`, and then `v` is unused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub labels: Labels,
     pub t: i64,
     pub v: f64,
-    pub histogram: bool,
+    pub h: Option<FloatHistogram>,
 }
 
 /// The result of a range query.
@@ -64,16 +72,6 @@ pub enum QueryResult {
 }
 
 impl QueryResult {
-    /// Whether any part of this result is a native histogram, which the
-    /// protocol cannot carry yet.
-    pub fn has_histograms(&self) -> bool {
-        match self {
-            QueryResult::Matrix(series) => series.iter().any(|s| s.histograms > 0),
-            QueryResult::Vector(samples) => samples.iter().any(|s| s.histogram),
-            _ => false,
-        }
-    }
-
     pub fn kind(&self) -> &'static str {
         match self {
             QueryResult::Matrix(_) => "matrix",

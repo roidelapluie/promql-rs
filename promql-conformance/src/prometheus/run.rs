@@ -31,12 +31,13 @@
 
 use std::collections::BTreeMap;
 
+use promql_model::histogram::{custom_bucket_bounds_match, FloatHistogram, Span};
+use promql_parser::ast::SequenceValue;
 use promql_parser::SeriesDescription;
 
-use super::script::{Command, Eval, Expected, LoadBlock, Range, Script, Timing, Unsupported};
-use crate::result::{
-    Engine, EngineError, Labels, LoadedSeries, Point, QueryResult, Sample, Series,
-};
+use super::nhcb;
+use super::script::{Command, Eval, Expected, LoadBlock, Range, Script, Timing};
+use crate::result::{Engine, EngineError, Labels, LoadedSeries, QueryResult, Sample, Series};
 
 /// Relative tolerance, from upstream's `defaultEpsilon`.
 pub const EPSILON: f64 = 0.000001;
@@ -82,8 +83,8 @@ pub enum Verdict {
     /// The engine has not implemented something the query needs. Named
     /// so the suite can count cases per missing feature.
     Unsupported(String),
-    /// Nothing to hold the engine to — an unreadable load block or
-    /// expected row, which today means native histograms.
+    /// Nothing to hold the engine to: an unreadable load block or
+    /// expected row, see [`super::script::Unsupported`].
     Skipped(String),
     /// The query is experimental syntax: stock Prometheus refuses it unless
     /// the named `--enable-feature` values are on. Not part of the core
@@ -143,17 +144,50 @@ pub struct Outcome {
 struct Block {
     series: Vec<SeriesDescription>,
     interval_secs: f64,
-    /// Label sets of the series lines in this block that did not load,
-    /// native-histogram descriptors today; `None` for a line whose labels
-    /// could not be read. An eval selecting one is skipped: the data it
+    /// Label sets of the series lines in this block that did not load;
+    /// `None` for a line whose labels could not be read. An eval selecting one is skipped: the data it
     /// asks about is missing. Matched like `histograms`, by label matchers,
     /// because a check on metric names alone skipped float evals that
     /// share a name prefix or a block with a histogram.
     unloaded: Vec<Option<Labels>>,
     /// Label sets of the series this block loads with native histogram
-    /// samples. `None` for a line whose labels could not be read, which
-    /// any selector is taken to match.
+    /// samples.
     histograms: Vec<Option<Labels>>,
+}
+
+impl Block {
+    /// What upstream's `loadCmd` stores: the block's lines and, under
+    /// `load_with_nhcb`, the native histograms its classic ones convert to.
+    fn new(block: &LoadBlock) -> Self {
+        let mut series: Vec<SeriesDescription> = block.parsed().cloned().collect();
+        let mut unloaded: Vec<Option<Labels>> = block
+            .unsupported()
+            .map(|u| series_labels(&u.text))
+            .collect();
+        if block.with_nhcb {
+            match nhcb::derive(&block.parsed().collect::<Vec<_>>()) {
+                Ok(derived) => series.extend(derived),
+                // Upstream fails the whole script here. The corpus has no
+                // such block; without the data no eval below is a verdict.
+                Err(_) => unloaded.push(None),
+            }
+        }
+        let histograms = series
+            .iter()
+            .filter(|sd| holds_histogram(sd))
+            .map(|sd| Some(labels_of(sd)))
+            .collect();
+        Self {
+            series,
+            interval_secs: block.interval_secs,
+            unloaded,
+            histograms,
+        }
+    }
+}
+
+fn holds_histogram(sd: &SeriesDescription) -> bool {
+    sd.values.iter().any(|v| v.histogram.is_some())
 }
 
 /// Run every eval in a script, in source order.
@@ -168,16 +202,7 @@ pub fn run_script(engine: &dyn Engine, script: &Script) -> Vec<Outcome> {
     for command in &script.commands {
         match command {
             Command::Clear => active.clear(),
-            Command::Load(load) => active.push(Block {
-                series: load.block.parsed().cloned().collect(),
-                interval_secs: load.block.interval_secs,
-                unloaded: load
-                    .block
-                    .unsupported()
-                    .map(|u| series_labels(&u.text))
-                    .collect(),
-                histograms: histogram_series(&load.block),
-            }),
+            Command::Load(load) => active.push(Block::new(&load.block)),
             Command::Eval(eval) => {
                 let key = case_key(eval);
                 let n = seen.entry(key.clone()).or_insert(0);
@@ -206,45 +231,11 @@ pub fn run_script(engine: &dyn Engine, script: &Script) -> Vec<Outcome> {
 }
 
 fn has_histograms(eval: &Eval, active: &[Block]) -> bool {
-    eval.unsupported
-        .iter()
-        .any(|u| u.reason == Unsupported::NativeHistogram)
-        || selects(&eval.query, active.iter().flat_map(|b| &b.histograms))
-}
-
-/// The series a block holds as native histograms, as upstream's `loadCmd`
-/// would store them: every `{{…}}` line, and under `load_with_nhcb` the
-/// series `appendCustomHistogram` derives from classic `_bucket`, `_sum`
-/// and `_count` lines. The derived ones are floats in the text, so missing
-/// them would file `histogram_quantile(0.5, foo)` as a core failure.
-fn histogram_series(block: &LoadBlock) -> Vec<Option<Labels>> {
-    let mut out: Vec<Option<Labels>> = block
-        .unsupported()
-        .filter(|u| u.reason == Unsupported::NativeHistogram)
-        .map(|u| series_labels(&u.text))
-        .collect();
-    if block.with_nhcb {
-        for desc in block.parsed() {
-            let mut labels = labels_of(desc);
-            let Some(name) = labels.get(METRIC_NAME) else {
-                continue;
-            };
-            // `GetHistogramMetricBaseName`: first suffix that cuts wins.
-            let Some(base) = ["_bucket", "_sum", "_count"]
-                .iter()
-                .find_map(|s| name.strip_suffix(s))
-            else {
-                continue;
-            };
-            let base = base.to_string();
-            labels.insert(METRIC_NAME.to_string(), base);
-            labels.remove("le");
-            if !out.contains(&Some(labels.clone())) {
-                out.push(Some(labels));
-            }
-        }
-    }
-    out
+    let expected = match &eval.expected {
+        Expected::Series(rows) => rows.iter().any(|row| holds_histogram(&row.desc)),
+        _ => false,
+    };
+    expected || selects(&eval.query, active.iter().flat_map(|b| &b.histograms))
 }
 
 const METRIC_NAME: &str = "__name__";
@@ -444,9 +435,7 @@ fn evaluate(engine: &dyn Engine, eval: &Eval, active: &[Block]) -> Verdict {
         ));
     }
     if selects(&eval.query, active.iter().flat_map(|b| &b.unloaded)) {
-        return Verdict::Skipped(
-            "a series it may read did not load (native histogram)".to_string(),
-        );
+        return Verdict::Skipped("a series it may read did not load".to_string());
     }
 
     let load: Vec<LoadedSeries<'_>> = active
@@ -555,8 +544,87 @@ fn verify(eval: &Eval, actual: QueryResult) -> Result<(), String> {
 /// One expected series, already resolved to timestamps.
 struct Expected1 {
     labels: Labels,
-    points: Vec<Point>,
+    points: Vec<(i64, SequenceValue)>,
     pos: usize,
+}
+
+impl Expected1 {
+    /// Hold a vector's sample to the only point an instant eval expects.
+    fn check_sample(&self, got: &Sample) -> Result<(), String> {
+        let Some((_, want)) = self.points.first() else {
+            return Err(format!("expected no sample, got {}", got.v));
+        };
+        check_value(want, got.v, got.h.as_ref())
+    }
+}
+
+/// The value half of upstream's `compareResult`: a sample is of the kind the
+/// script says, and close enough to it.
+fn check_value(want: &SequenceValue, v: f64, h: Option<&FloatHistogram>) -> Result<(), String> {
+    match (&want.histogram, h) {
+        (None, None) if almost_equal(want.value, v, EPSILON) => Ok(()),
+        (None, None) => Err(format!("expected {}, got {v}", want.value)),
+        (None, Some(h)) => Err(format!(
+            "expected float {}, got histogram {}",
+            want.value,
+            h.test_expression()
+        )),
+        (Some(want), None) => Err(format!(
+            "expected histogram {}, got float {v}",
+            want.test_expression()
+        )),
+        (Some(expected), Some(h)) => {
+            let (mut e, mut g) = (FloatHistogram::clone(expected), h.clone());
+            e.compact(0);
+            g.compact(0);
+            if histograms_match(&e, &g, want.counter_reset_hint_set) {
+                return Ok(());
+            }
+            Err(format!(
+                "expected {}, got {}",
+                expected.test_expression(),
+                h.test_expression()
+            ))
+        }
+    }
+}
+
+/// Upstream's `compareNativeHistogram`. The hint counts only where the
+/// script spells it out.
+fn histograms_match(want: &FloatHistogram, got: &FloatHistogram, hint_set: bool) -> bool {
+    let close = |a, b| almost_equal(a, b, EPSILON);
+    let buckets_match =
+        |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| close(*a, *b));
+    want.schema == got.schema
+        && close(want.count, got.count)
+        && close(want.sum, got.sum)
+        && (!want.uses_custom_buckets()
+            || custom_bucket_bounds_match(&want.custom_values, &got.custom_values))
+        && want.zero_threshold == got.zero_threshold
+        && close(want.zero_count, got.zero_count)
+        && spans_match(&want.negative_spans, &got.negative_spans)
+        && buckets_match(&want.negative_buckets, &got.negative_buckets)
+        && spans_match(&want.positive_spans, &got.positive_spans)
+        && buckets_match(&want.positive_buckets, &got.positive_buckets)
+        && (!hint_set || want.counter_reset_hint == got.counter_reset_hint)
+}
+
+/// Upstream's `spansMatch`: a span of length zero only moves the offset of
+/// the next one, and says nothing at the end.
+fn spans_match(a: &[Span], b: &[Span]) -> bool {
+    fn folded(spans: &[Span]) -> Vec<(i64, u32)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for s in spans {
+            offset += i64::from(s.offset);
+            if s.length > 0 {
+                out.push((offset, s.length));
+                offset = 0;
+            }
+        }
+        out
+    }
+    folded(a) == folded(b)
 }
 
 fn expected_rows(eval: &Eval, start_ms: i64, step_ms: i64) -> Vec<Expected1> {
@@ -572,10 +640,7 @@ fn expected_rows(eval: &Eval, start_ms: i64, step_ms: i64) -> Vec<Expected1> {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| !v.omitted)
-                .map(|(i, v)| Point {
-                    t: start_ms + i as i64 * step_ms,
-                    v: v.value,
-                })
+                .map(|(i, v)| (start_ms + i as i64 * step_ms, v.clone()))
                 .collect(),
             pos: row.pos,
         })
@@ -606,21 +671,28 @@ fn normalise_vector(actual: QueryResult) -> Result<Vec<Sample>, String> {
     };
     let mut out = Vec::with_capacity(series.len());
     for s in series {
-        match s.floats.len() {
+        match (s.floats.as_slice(), s.histograms.as_slice()) {
             // A series with no point at the eval time simply is not in
             // the instant result.
-            0 => continue,
-            1 => out.push(Sample {
+            ([], []) => continue,
+            ([p], []) => out.push(Sample {
                 labels: s.labels,
-                t: s.floats[0].t,
-                v: s.floats[0].v,
-                histogram: false,
+                t: p.t,
+                v: p.v,
+                h: None,
             }),
-            n => {
+            ([], [p]) => out.push(Sample {
+                h: Some(p.h.clone()),
+                labels: s.labels,
+                t: p.t,
+                v: 0.0,
+            }),
+            (floats, histograms) => {
+                let n = floats.len() + histograms.len();
                 return Err(format!(
                     "HARNESS FAILURE (not an engine failure): a single-step query \
                      returned {n} points for one series"
-                ))
+                ));
             }
         }
     }
@@ -631,7 +703,7 @@ fn normalise_scalar(actual: QueryResult) -> Result<f64, String> {
     match actual {
         QueryResult::Scalar { v, .. } => Ok(v),
         QueryResult::Matrix(series) => match series.as_slice() {
-            [s] if s.floats.len() == 1 => Ok(s.floats[0].v),
+            [s] if s.floats.len() == 1 && s.histograms.is_empty() => Ok(s.floats[0].v),
             [] => Err("expected a scalar, got an empty result".to_string()),
             _ => Err(format!("expected a scalar, got {} series", series.len())),
         },
@@ -667,10 +739,8 @@ fn compare_vector(want: &[Expected1], got: &[Sample], ordered: bool) -> Result<(
                     g.labels
                 ));
             }
-            let wv = w.points.first().map(|p| p.v).unwrap_or(f64::NAN);
-            if !almost_equal(wv, g.v, EPSILON) {
-                return Err(format!("position {}: expected {wv}, got {}", i + 1, g.v));
-            }
+            w.check_sample(g)
+                .map_err(|e| format!("position {}: {e}", i + 1))?;
         }
         return Ok(());
     }
@@ -680,10 +750,8 @@ fn compare_vector(want: &[Expected1], got: &[Sample], ordered: bool) -> Result<(
         let Some(g) = by_labels.get(&w.labels) else {
             return Err(format!("expected metric {:?} not in the result", w.labels));
         };
-        let wv = w.points.first().map(|p| p.v).unwrap_or(f64::NAN);
-        if !almost_equal(wv, g.v, EPSILON) {
-            return Err(format!("{:?}: expected {wv}, got {}", w.labels, g.v));
-        }
+        w.check_sample(g)
+            .map_err(|e| format!("{:?}: {e}", w.labels))?;
     }
     Ok(())
 }
@@ -706,27 +774,31 @@ fn compare_matrix(want: &[Expected1], got: &[Series]) -> Result<(), String> {
         let Some(g) = by_labels.get(&w.labels) else {
             return Err(format!("expected metric {:?} not in the result", w.labels));
         };
-        if w.points.len() != g.floats.len() {
+        // By time: upstream compares each kind's list with its own, which
+        // accepts the same answers because a timestamp is in one of them.
+        let mut got: Vec<(i64, f64, Option<&FloatHistogram>)> = g
+            .floats
+            .iter()
+            .map(|p| (p.t, p.v, None))
+            .chain(g.histograms.iter().map(|p| (p.t, 0.0, Some(&p.h))))
+            .collect();
+        got.sort_by_key(|(t, ..)| *t);
+        if w.points.len() != got.len() {
             return Err(format!(
                 "{:?}: expected {} point(s), got {}",
                 w.labels,
                 w.points.len(),
-                g.floats.len()
+                got.len()
             ));
         }
-        for (wp, gp) in w.points.iter().zip(&g.floats) {
-            if wp.t != gp.t {
+        for ((wt, want), (gt, v, h)) in w.points.iter().zip(got) {
+            if *wt != gt {
                 return Err(format!(
-                    "{:?}: expected a point at {}, got one at {}",
-                    w.labels, wp.t, gp.t
+                    "{:?}: expected a point at {wt}, got one at {gt}",
+                    w.labels
                 ));
             }
-            if !almost_equal(wp.v, gp.v, EPSILON) {
-                return Err(format!(
-                    "{:?} @{}: expected {}, got {}",
-                    w.labels, wp.t, wp.v, gp.v
-                ));
-            }
+            check_value(want, v, h).map_err(|e| format!("{:?} @{wt}: {e}", w.labels))?;
         }
     }
     Ok(())
@@ -755,7 +827,10 @@ fn unexpected_labels<'a>(
 fn describe(result: &QueryResult) -> String {
     match result {
         QueryResult::Matrix(series) => {
-            let samples: usize = series.iter().map(|s| s.floats.len()).sum();
+            let samples: usize = series
+                .iter()
+                .map(|s| s.floats.len() + s.histograms.len())
+                .sum();
             format!("a matrix of {} series, {samples} samples", series.len())
         }
         QueryResult::Vector(samples) => format!("a vector of {} samples", samples.len()),
@@ -816,7 +891,7 @@ mod tests {
 
     use std::cell::RefCell;
 
-    use crate::result::EngineError;
+    use crate::result::{EngineError, HistogramPoint, Point};
 
     use super::super::script::parse;
 
@@ -849,7 +924,7 @@ mod tests {
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect(),
                     floats: points.iter().map(|&(t, v)| Point { t, v }).collect(),
-                    histograms: 0,
+                    histograms: Vec::new(),
                 })
                 .collect(),
         )
@@ -942,7 +1017,7 @@ mod tests {
             labels: [("job".to_string(), "a".to_string())].into(),
             t: 0,
             v,
-            histogram: false,
+            h: None,
         };
         let vector = Typed(QueryResult::Vector(vec![sample(7.0)]));
         assert_eq!(
@@ -1183,19 +1258,17 @@ mod tests {
     #[test]
     fn only_an_eval_selecting_a_series_that_did_not_load_is_skipped() {
         let engine = Stub(|_: &str| Ok(matrix(&[])));
-        let script = format!(
-            "load 1m\n  h{{job=\"y\"}} {HIST}\n  h_total{{job=\"x\"}} 1\n\n\
+        let script = "load 1m\n  h{job=\"y\"}@st 1\n  h_total{job=\"x\"} 1\n\n\
              eval instant at 0m h_total\n\n\
-             eval instant at 0m absent_over_time({{job=\"x\"}}[1m])\n\n\
-             eval instant at 0m h\n"
-        );
-        let got = verdicts(&script, &engine);
+             eval instant at 0m absent_over_time({job=\"x\"}[1m])\n\n\
+             eval instant at 0m h\n";
+        let got = verdicts(script, &engine);
         assert_eq!(got[..2], [Verdict::Pass, Verdict::Pass]);
         assert!(matches!(got[2], Verdict::Skipped(_)), "{got:?}");
     }
 
     #[test]
-    fn a_histogram_line_gives_up_its_labels_in_either_spelling() {
+    fn an_unread_line_gives_up_its_labels_in_either_spelling() {
         let labels = |pairs: &[(&str, &str)]| -> Option<Labels> {
             Some(
                 pairs
@@ -1216,6 +1289,47 @@ mod tests {
             series_labels(&format!("{{__name__=\"h\", b=\"c\"}} {HIST}")),
             labels(&[("__name__", "h"), ("b", "c")])
         );
+    }
+
+    #[test]
+    fn a_histogram_is_held_to_the_expected_one() {
+        let histogram = |text: &str| {
+            let sd = promql_parser::parse_series_desc(&format!("h {text}")).unwrap();
+            FloatHistogram::clone(sd.values[0].histogram.as_ref().unwrap())
+        };
+        let got = "{{schema:1 sum:5 count:4 counter_reset_hint:gauge buckets:[1 3]}}";
+        let engine = Stub(|_: &str| {
+            let point = HistogramPoint {
+                t: 0,
+                h: histogram(got),
+            };
+            Ok(QueryResult::Matrix(vec![Series {
+                labels: Labels::new(),
+                floats: Vec::new(),
+                histograms: vec![point],
+            }]))
+        });
+        for (want, passes) in [
+            (got, true),
+            // The hint is not asserted unless it is spelled out, and empty
+            // buckets do not count.
+            ("{{schema:1 sum:5 count:4 buckets:[1 3 0 0]}}", true),
+            (
+                "{{schema:1 sum:5 count:4 counter_reset_hint:reset buckets:[1 3]}}",
+                false,
+            ),
+            ("{{schema:1 sum:5 count:4 buckets:[2 2]}}", false),
+            ("{{schema:1 sum:5 count:4 offset:1 buckets:[1 3]}}", false),
+            ("{{schema:0 sum:5 count:4 buckets:[1 3]}}", false),
+            ("{{schema:1 sum:6 count:4 buckets:[1 3]}}", false),
+            ("0", false),
+        ] {
+            for eval in ["instant at 0", "range from 0 to 0 step 1m"] {
+                let script = format!("eval {eval} q\n  {{}} {want}\n");
+                let verdict = &verdicts(&script, &engine)[0];
+                assert_eq!(verdict.is_pass(), passes, "{eval}, {want}: {verdict:?}");
+            }
+        }
     }
 
     #[test]

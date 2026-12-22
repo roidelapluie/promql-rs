@@ -13,8 +13,12 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use promql_engine::series::{coalesce, decode};
 use promql_engine::{InstantResult, MemorySeriesSource, RangeQuery, SeriesIdEncoding};
+use promql_model::histogram::FloatHistogram;
+use promql_parser::ast::SequenceValue;
 
-use crate::result::{Engine, EngineError, LoadedSeries, Point, QueryResult, Sample, Series};
+use crate::result::{
+    Engine, EngineError, HistogramPoint, LoadedSeries, Point, QueryResult, Sample, Series,
+};
 
 pub struct DataFusionEngine {
     inner: promql_engine::Engine,
@@ -147,7 +151,7 @@ fn engine_options() -> promql_engine::EngineOptions {
 /// them back: the store's own accessor is test-only *within the engine*
 /// and invisible from here.
 fn merge(load: &[LoadedSeries<'_>]) -> Vec<promql_engine::Series> {
-    let mut merged: BTreeMap<Vec<(&str, &str)>, BTreeMap<i64, f64>> = BTreeMap::new();
+    let mut merged: BTreeMap<Vec<(&str, &str)>, BTreeMap<i64, &SequenceValue>> = BTreeMap::new();
 
     for block in load {
         let interval_ms = (block.interval_secs * 1000.0).round() as i64;
@@ -173,12 +177,8 @@ fn merge(load: &[LoadedSeries<'_>]) -> Vec<promql_engine::Series> {
             }
 
             let samples = merged.entry(labels).or_default();
-            // A native histogram has no float to store until the engine
-            // carries histogram samples: skip it rather than store `value`,
-            // which is 0 for a histogram point.
-            let floats = sd.values.iter().enumerate();
-            for (i, v) in floats.filter(|(_, v)| !v.omitted && v.histogram.is_none()) {
-                samples.insert(i as i64 * interval_ms, v.value);
+            for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
+                samples.insert(i as i64 * interval_ms, v);
             }
         }
     }
@@ -186,8 +186,18 @@ fn merge(load: &[LoadedSeries<'_>]) -> Vec<promql_engine::Series> {
     merged
         .into_iter()
         .map(|(labels, samples)| {
-            let (timestamps, values) = samples.into_iter().unzip();
+            let mut histograms = Vec::new();
+            let (mut timestamps, mut values) = (Vec::new(), Vec::new());
+            for (t, v) in samples {
+                if let Some(h) = &v.histogram {
+                    histograms.push((t, FloatHistogram::clone(h)));
+                } else {
+                    timestamps.push(t);
+                    values.push(v.value);
+                }
+            }
             promql_engine::Series::new(&labels, timestamps, values)
+                .and_then(|s| s.with_histograms(histograms))
                 .expect("a sorted map yields ascending timestamps and unique names")
         })
         .collect()
@@ -236,7 +246,14 @@ fn series_of(
                 .zip(s.values())
                 .map(|(&t, &v)| Point { t, v })
                 .collect(),
-            histograms: 0,
+            histograms: s
+                .histograms()
+                .iter()
+                .map(|(t, h)| HistogramPoint {
+                    t: *t,
+                    h: h.clone(),
+                })
+                .collect(),
         })
         .collect())
 }
@@ -255,16 +272,22 @@ impl Engine for DataFusionEngine {
                 // time, whatever time the point it came from carried.
                 let samples = series_of(decode(&batches))?
                     .into_iter()
-                    .map(|s| match s.floats.as_slice() {
-                        [p] => Ok(Sample {
+                    .map(|s| match (s.floats.as_slice(), s.histograms.as_slice()) {
+                        ([p], []) => Ok(Sample {
                             labels: s.labels,
                             t: at_ms,
                             v: p.v,
-                            histogram: false,
+                            h: None,
                         }),
-                        points => Err(EngineError::Other(format!(
+                        ([], [p]) => Ok(Sample {
+                            h: Some(p.h.clone()),
+                            labels: s.labels,
+                            t: at_ms,
+                            v: 0.0,
+                        }),
+                        (floats, histograms) => Err(EngineError::Other(format!(
                             "an instant vector series carried {} points",
-                            points.len()
+                            floats.len() + histograms.len()
                         ))),
                     })
                     .collect::<Result<_, _>>()?;

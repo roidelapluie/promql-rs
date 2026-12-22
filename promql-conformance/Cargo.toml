@@ -13,6 +13,7 @@ bench = false
 
 [dependencies]
 promql-engine = { path = "../promql-engine" }
+promql-model = { path = "../promql-model" }
 promql-parser = { path = "../promql-parser" }
 regex = { workspace = true }
 serde = { workspace = true }

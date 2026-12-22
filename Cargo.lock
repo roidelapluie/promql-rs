@@ -3046,6 +3046,7 @@ version = "0.1.0"
 dependencies = [
  "libtest-mimic",
  "promql-engine",
+ "promql-model",
  "promql-parser",
  "regex",
  "serde",
