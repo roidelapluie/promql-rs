@@ -173,6 +173,14 @@ decoded, as do those of a released batch that a later window can reach, and
 `last_over_time` holds one. A fold charges the work budget for the buckets it
 reads.
 
+`histogram_count` and `histogram_sum` over `rate` or `increase` can differ from
+upstream on samples hinted as gauges. Upstream then drops the buckets while it
+reads (`SkipHistogramBuckets`). `HistogramStatsIterator` looks for resets before
+it drops them, except in a sample that already has a hint, and a gauge hint makes
+`DetectReset` compare what is left. A reset that shows only in the buckets is
+missed there. Here the buckets are always read, so the answer is the count of
+what `rate` returns on its own. This is deliberate.
+
 `offset` and `@` move window ends, which determine the answering block. Under
 `@`, every step shares one pinned sample window, so one block answers the
 whole grid and samples outside that window are not copied. Ordinary range
