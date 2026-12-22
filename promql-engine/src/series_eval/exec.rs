@@ -58,14 +58,15 @@ use datafusion::physical_plan::{
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
 };
 use futures::{Stream, StreamExt};
-use promql_model::histogram::FloatHistogram;
 
 use super::{evaluated_columns, state};
-use crate::buffer::{EvalContext, Kernel, PushCursor, WorkBudget};
+use crate::buffer::{EvalContext, HistogramUse, Kernel, PushCursor, WorkBudget};
 use crate::error::{EngineError, SeriesError};
-use crate::histogram::{self, Entries, HistogramsBuilder, HistogramsReader, HISTOGRAMS};
+use crate::histogram::{Entries, HistogramsBuilder, HistogramsReader, Payload, HISTOGRAMS};
 use crate::params::Params;
-use crate::selector::{is_stale, Pick, STALE_NAN_BITS};
+use crate::range::{Fold, Window};
+use crate::range_histogram;
+use crate::selector::{is_stale, STALE_NAN_BITS};
 use crate::series::{
     self, Block, SamplesBuilder, BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID,
 };
@@ -300,7 +301,10 @@ impl ExecutionPlan for SeriesEvalExec {
         };
         Ok(Box::pin(cooperative(SeriesStream {
             input: Some(input),
-            histograms: schema.index_of(HISTOGRAMS).is_ok(),
+            histograms: schema
+                .index_of(HISTOGRAMS)
+                .ok()
+                .and_then(|_| self.kernel.histogram_use()),
             merged: None,
             payloads: Payloads::default(),
             schema: self.schema(),
@@ -515,22 +519,7 @@ impl SeriesId {
     }
 }
 
-/// A sample the selector may pick, of either kind.
-enum Payload {
-    Float(f64),
-    Histogram(FloatHistogram),
-}
-
-impl Payload {
-    fn heap_size(&self) -> usize {
-        match self {
-            Payload::Float(_) => 0,
-            Payload::Histogram(h) => histogram::heap_size(h),
-        }
-    }
-}
-
-/// What the selector walks in place of a sample: its ordinal in the series,
+/// What a kernel walks in place of a sample: its ordinal in the series,
 /// which is a small integer and so never the bits of a stale marker, or the
 /// marker.
 fn sample_tag(ordinal: u64, stale: bool) -> f64 {
@@ -601,24 +590,83 @@ struct RawRow<'a> {
     histograms: std::ops::Range<usize>,
 }
 
-/// The samples of the open series that are answers, or may still become one.
+/// The samples of the open series that are answers, or that a later step may
+/// still read.
 #[derive(Default)]
 struct Payloads {
     /// Samples walked so far.
     walked: u64,
     /// Evaluated samples whose payload is in `picked`.
     settled: usize,
-    /// By ascending ordinal, each once however many steps picked it.
+    /// By ascending ordinal, each once however many steps picked it. What a
+    /// kernel computed from its window is numbered in the order computed.
     picked: Vec<(u64, Payload)>,
     /// The only sample a later step can pick that none has picked yet.
     candidate: Option<(u64, Payload)>,
-    /// Heap of the histograms in both.
+    /// For a kernel that folds its window: the samples of the last one, or all
+    /// a later one can read of the rows let go.
+    window: Vec<(u64, Payload)>,
+    /// Heap of the histograms in all three.
     bytes: usize,
 }
 
 impl Payloads {
     fn heap_size(&self) -> usize {
-        self.bytes + self.picked.capacity() * std::mem::size_of::<(u64, Payload)>()
+        let slots = self.picked.capacity() + self.window.capacity();
+        self.bytes + slots * std::mem::size_of::<(u64, Payload)>()
+    }
+
+    /// Make `window` start with the samples `tags` stand for. They start no
+    /// earlier than those of the previous call.
+    fn cover(&mut self, tags: &[f64], decode: impl Fn(u64) -> Result<Payload>) -> Result<()> {
+        let first = tags.first().map_or(u64::MAX, |tag| tag.to_bits());
+        let left = self.window.partition_point(|(o, _)| *o < first);
+        for (_, payload) in self.window.drain(..left) {
+            self.bytes -= payload.heap_size();
+        }
+        for tag in tags.iter().skip(self.window.len()) {
+            let ordinal = tag.to_bits();
+            let payload = decode(ordinal)?;
+            self.bytes += payload.heap_size();
+            self.window.push((ordinal, payload));
+        }
+        debug_assert!(tags
+            .iter()
+            .zip(&self.window)
+            .all(|(tag, (o, _))| tag.to_bits() == *o));
+        Ok(())
+    }
+
+    /// The value of a window of tags: a float, or what stands for the
+    /// histogram computed where the kernel `answers` with them.
+    fn fold(
+        &mut self,
+        fold: Fold,
+        w: &Window,
+        budget: &mut WorkBudget,
+        answers: bool,
+        decode: impl Fn(u64) -> Result<Payload>,
+    ) -> Result<Option<f64>> {
+        if w.vs.is_empty() {
+            return Ok(None);
+        }
+        self.cover(w.vs, decode)?;
+        let samples = &self.window[..w.vs.len()];
+        let read: usize = samples.iter().map(|(_, p)| p.heap_size()).sum();
+        budget.account_kernel(read / std::mem::size_of::<f64>());
+        let value = range_histogram::evaluate(fold, w, samples)
+            .map_err(|e| external(SeriesError::Invalid(e.to_string())))?;
+        Ok(match value {
+            Some(Payload::Float(v)) if !answers => Some(v),
+            None => None,
+            Some(payload) => {
+                debug_assert!(answers);
+                let ordinal = self.picked.len() as u64;
+                self.bytes += payload.heap_size();
+                self.picked.push((ordinal, payload));
+                Some(f64::from_bits(ordinal))
+            }
+        })
     }
 
     /// Keep what the walk since the last call picked and its new candidate,
@@ -781,8 +829,8 @@ fn samples_with_declared_fields(samples: ListArray, item: &FieldRef) -> Result<L
 
 struct SeriesStream {
     input: Option<SendableRecordBatchStream>,
-    /// Whether the input carries `histograms`.
-    histograms: bool,
+    /// What the kernel does with `histograms`, where the input carries it.
+    histograms: Option<HistogramUse>,
     merged: Option<MergedRow>,
     /// Of `current`. Not a field of it: float series must not pay for its size.
     payloads: Payloads,
@@ -867,9 +915,25 @@ impl SeriesStream {
             return Ok(true);
         };
         if !current.sealed {
-            let finished = current
-                .fold
-                .finish_output_budgeted(&self.block.as_ref().expect("open block").context, budget);
+            let released =
+                |ordinal| internal_err!("sample {ordinal} was read after its row was released");
+            let context = &self.block.as_ref().expect("open block").context;
+            let finished = if let Some(HistogramUse::Fold { answers }) = self.histograms {
+                let mut failed = None;
+                let payloads = &mut self.payloads;
+                let finished = current
+                    .fold
+                    .finish_folding(context, budget, |fold, w, budget| {
+                        let value = payloads.fold(fold, w, budget, answers, released);
+                        value.unwrap_or_else(|e| {
+                            failed.get_or_insert(e);
+                            None
+                        })
+                    });
+                failed.map_or(Ok(finished), Err)?
+            } else {
+                current.fold.finish_output_budgeted(context, budget)
+            };
             current.sealed = finished;
             // Closing may grow finalized output while old sweep/window capacity
             // still lives. A failed checkpoint must not be rescued by freeing it.
@@ -877,13 +941,11 @@ impl SeriesStream {
             if !finished {
                 return Ok(false);
             }
-            if self.keeps_payloads() {
+            if self.histograms == Some(HistogramUse::Pick) {
                 // Closing picks the candidate or nothing.
                 let current = self.current.as_ref().expect("sealed series");
                 let context = &self.block.as_ref().expect("open block").context;
-                self.payloads.settle(&current.fold, context, |ordinal| {
-                    internal_err!("sample {ordinal} was picked after its row was released")
-                })?;
+                self.payloads.settle(&current.fold, context, released)?;
             }
             self.current
                 .as_mut()
@@ -956,7 +1018,7 @@ impl SeriesStream {
         // Both owned labels/results and their copied destination must fit.
         self.charge(0)?;
         self.current = None;
-        if self.histograms {
+        if self.histograms.is_some() {
             self.payloads = Payloads::default();
         }
         let output = self.output.as_ref().expect("finished output row");
@@ -967,15 +1029,13 @@ impl SeriesStream {
         Ok(true)
     }
 
-    /// Whether the answers may be histograms: `timestamp()` needs only to
-    /// know when a sample is and whether it is stale.
+    /// Whether the answers may be histograms, and so are in `payloads`.
     fn keeps_payloads(&self) -> bool {
-        self.histograms && self.kernel == Kernel::Selector(Pick::Value)
+        self.histograms.is_some() && self.kernel.answers_histograms()
     }
 
     /// Push a row that may hold histograms; false if it must resume.
     fn push_merged(&mut self, row: &RawRow<'_>, budget: &mut WorkBudget) -> Result<bool> {
-        let keeps_payloads = self.keeps_payloads();
         let context = &self.block.as_ref().expect("open block").context;
         let current = self.current.as_mut().expect("open series");
         let merged = self
@@ -987,17 +1047,35 @@ impl SeriesStream {
         }
         let (ts, tags) = (&merged.ts, &merged.tags);
         let cursor = &mut self.push_cursor;
-        if !current
-            .fold
-            .push_budgeted(context, ts, tags, cursor, budget)
-        {
+        let decode = |ordinal| merged.payload(row, ordinal);
+        let finished = if let Some(HistogramUse::Fold { answers }) = self.histograms {
+            let mut failed = None;
+            let payloads = &mut self.payloads;
+            let fold = |fold, w: &Window<'_>, budget: &mut WorkBudget| {
+                let value = payloads.fold(fold, w, budget, answers, decode);
+                value.unwrap_or_else(|e| {
+                    failed.get_or_insert(e);
+                    None
+                })
+            };
+            let finished = current
+                .fold
+                .push_folding(context, ts, tags, cursor, budget, fold);
+            failed.map_or(Ok(finished), Err)?
+        } else {
+            current
+                .fold
+                .push_budgeted(context, ts, tags, cursor, budget)
+        };
+        if !finished {
             self.merged = Some(merged);
             return Ok(false);
         }
         self.payloads.walked += merged.ts.len() as u64;
-        if keeps_payloads {
-            let decode = |ordinal| merged.payload(row, ordinal);
-            self.payloads.settle(&current.fold, context, decode)?;
+        match self.histograms {
+            Some(HistogramUse::Pick) => self.payloads.settle(&current.fold, context, decode)?,
+            Some(HistogramUse::Fold { .. }) => self.payloads.cover(current.fold.live(), decode)?,
+            Some(HistogramUse::Presence) | None => {}
         }
         // What was decoded may be large: do not wait for the end of the batch.
         self.charge(merged.heap_size())?;
@@ -1063,9 +1141,13 @@ impl SeriesStream {
                         self.output_ready = true;
                         return Ok(row);
                     }
+                    let context = EvalContext::new(self.kernel, self.grid.for_block(bounds));
                     self.block = Some(CurrentBlock {
                         bounds,
-                        context: EvalContext::new(self.kernel, self.grid.for_block(bounds)),
+                        context: match self.histograms {
+                            Some(_) => context.over_ordinals(),
+                            None => context,
+                        },
                     });
                 }
             }

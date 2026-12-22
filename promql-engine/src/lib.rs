@@ -51,6 +51,7 @@ pub(crate) mod params;
 pub(crate) mod plan;
 mod quantile;
 pub mod range; // benches/kernels.rs
+mod range_histogram;
 pub(crate) mod relabel;
 pub(crate) mod scalar;
 pub mod selector; // benches/kernels.rs

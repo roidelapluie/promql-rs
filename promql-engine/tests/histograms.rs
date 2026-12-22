@@ -30,6 +30,8 @@ fn descriptions() -> Vec<SeriesDescription> {
         r#"x{pod="mixed"} 1 {{schema:1 sum:5 count:4 buckets:[1 2 1]}} 3 {{sum:6 count:3 n_buckets:[3]}} stale _ 4 stale _x6 {{schema:-53 sum:1 count:5 custom_values:[5 10] buckets:[1 4]}} NaN 7"#,
         r#"x{pod="histograms"} {{schema:0 sum:1 count:1 buckets:[1]}}x8 _x9"#,
         r#"x{pod="floats"} 1+1x18"#,
+        // A counter that resets, then changes resolution and layout.
+        r#"x{pod="counter"} {{schema:1 sum:1 count:3 buckets:[1 2]}}+{{schema:1 sum:2 count:3 buckets:[1 1 1]}}x5 {{schema:1 sum:1 count:1 buckets:[1]}} {{schema:0 sum:4 count:4 buckets:[2 2]}} {{schema:0 sum:4 count:6 buckets:[2 2 2]}} {{schema:-53 sum:1 count:7 custom_values:[5 10] buckets:[1 6]}} {{schema:-53 sum:9 count:9 custom_values:[5 10] buckets:[2 7]}}"#,
         r#"y 1 2 3"#,
     ]
     .iter()
@@ -530,4 +532,173 @@ fn scaling_drops_empty_buckets_and_a_sign_keeps_them() {
             h.positive_buckets
         );
     }
+}
+
+/// The samples in `(t - range, t]` that are not stale, at every step.
+fn windows(range: &RangeQuery, window_ms: i64, of: impl Fn(&[Point]) -> Option<Point>) -> Answer {
+    let mut stored: Answer = descriptions().iter().filter_map(stored).collect();
+    stored.sort_by(|a, b| a.0.cmp(&b.0));
+    let steps = || (range.start_ms..=range.end_ms).step_by(range.step_ms as usize);
+    stored
+        .into_iter()
+        .map(|(pod, samples)| {
+            let answers = steps()
+                .filter_map(|t| {
+                    let window: Vec<Point> = samples
+                        .iter()
+                        .filter(|(at, p)| *at > t - window_ms && *at <= t && !is_stale(p))
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    (!window.is_empty()).then(|| Some((t, of(&window)?)))?
+                })
+                .collect();
+            (pod, answers)
+        })
+        .filter(|(_, answers): &(String, Vec<_>)| !answers.is_empty())
+        .collect()
+}
+
+fn answers(engine: &Engine, source: &MemorySeriesSource, q: &str, range: &RangeQuery) -> Answer {
+    let batches = engine.range_query(source, q, range).unwrap();
+    answer(&series::coalesce(series::decode(&batches).unwrap()).unwrap())
+}
+
+/// Functions whose answer follows from the samples of the window without
+/// histogram arithmetic.
+#[test]
+fn range_functions_see_both_kinds() {
+    fn number(v: f64) -> Option<Point> {
+        Some(Point::Float(v.to_bits()))
+    }
+    fn pairs(w: &[Point], of: impl Fn(&Point, &Point) -> bool) -> Option<Point> {
+        number(w.windows(2).filter(|p| of(&p[0], &p[1])).count() as f64)
+    }
+    fn floats(w: &[Point]) -> Vec<f64> {
+        w.iter()
+            .filter_map(|p| match p {
+                Point::Float(bits) => Some(f64::from_bits(*bits)),
+                Point::Histogram(_) => None,
+            })
+            .collect()
+    }
+    type Of = fn(&[Point]) -> Option<Point>;
+    let cases: [(&str, Of); 6] = [
+        ("count_over_time", |w| number(w.len() as f64)),
+        ("present_over_time", |_| number(1.0)),
+        ("last_over_time", |w| w.last().cloned()),
+        ("changes", |w| {
+            pairs(w, |prev, curr| match (prev, curr) {
+                (Point::Histogram(p), Point::Histogram(c)) => !c.equals(p),
+                (p, c) => p != c,
+            })
+        }),
+        ("resets", |w| {
+            pairs(w, |prev, curr| match (prev, curr) {
+                (Point::Histogram(p), Point::Histogram(c)) => c.detect_reset(p),
+                (Point::Float(p), Point::Float(c)) => f64::from_bits(*c) < f64::from_bits(*p),
+                _ => true,
+            })
+        }),
+        ("max_over_time", |w| {
+            floats(w).into_iter().reduce(f64::max).and_then(number)
+        }),
+    ];
+    for (func, of) in cases {
+        for window_ms in [20_000, 60_000, 150_000] {
+            let query = format!("{func}(x[{window_ms}ms])");
+            for batch_size in [1, 8192] {
+                let engine = engine(batch_size);
+                for (layout, source) in layouts() {
+                    for range in ranges() {
+                        assert_eq!(
+                            answers(&engine, &source, &query, &range),
+                            windows(&range, window_ms, of),
+                            "{query}, {layout}, batches of {batch_size}, {range:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Floats and histograms do not add up: a window with both has no answer.
+#[test]
+fn a_mixed_window_has_no_sum_and_no_rate() {
+    let mixed = |w: &[Point]| {
+        let histograms = w.iter().filter(|p| matches!(p, Point::Histogram(_)));
+        let n = histograms.count();
+        (n > 0 && n < w.len()).then(|| w[0].clone())
+    };
+    let range = RangeQuery::new(0, 600_000, 10_000);
+    let mixed: Vec<(String, i64)> = windows(&range, 120_000, mixed)
+        .into_iter()
+        .flat_map(|(pod, points)| points.into_iter().map(move |(t, _)| (pod.clone(), t)))
+        .collect();
+    assert!(!mixed.is_empty());
+    for func in [
+        "sum_over_time",
+        "avg_over_time",
+        "rate",
+        "increase",
+        "delta",
+    ] {
+        let query = format!("{func}(x[2m])");
+        for (pod, points) in answers(&engine(8192), &source(), &query, &range) {
+            for (t, _) in points {
+                assert!(!mixed.contains(&(pod.clone(), t)), "{query}, {pod} at {t}");
+            }
+        }
+    }
+}
+
+/// A step answers what an instant query at its time does, however the samples
+/// come in: nothing of the steps before is left in it.
+#[test]
+fn a_range_function_folds_every_window_afresh() {
+    let whole = source();
+    let one = engine(8192);
+    let mut histograms = 0;
+    for query in [
+        "rate(x[2m])",
+        "increase(x[70s])",
+        "delta(x[2m] offset 10s)",
+        "irate(x[2m])",
+        "idelta(x[1m])",
+        "sum_over_time(x[2m])",
+        "avg_over_time(x[2m])",
+        "deriv(x[2m])",
+        "predict_linear(x[2m], 60)",
+        "rate(x[2m] @ 100)",
+        "last_over_time(x[1m] @ 100)",
+        "predict_linear(x[2m] @ 100, 60)",
+    ] {
+        for (start, end, step) in [(0, 600_000, 30_000), (0, 600_000, 7_000)] {
+            let range = RangeQuery::new(start, end, step);
+            let mut want: std::collections::BTreeMap<String, Vec<(i64, Point)>> =
+                Default::default();
+            for t in (start..=end).step_by(step as usize) {
+                for (pod, points) in answers(&one, &whole, query, &RangeQuery::new(t, t, 1)) {
+                    want.entry(pod).or_default().extend(points);
+                }
+            }
+            let want: Answer = want.into_iter().collect();
+            histograms += want
+                .iter()
+                .flat_map(|(_, points)| points)
+                .filter(|(_, p)| matches!(p, Point::Histogram(_)))
+                .count();
+            for batch_size in [1, 8192] {
+                let engine = engine(batch_size);
+                for (layout, source) in layouts() {
+                    assert_eq!(
+                        answers(&engine, &source, query, &range),
+                        want,
+                        "{query}, {layout}, batches of {batch_size}, step {step}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(histograms > 100);
 }

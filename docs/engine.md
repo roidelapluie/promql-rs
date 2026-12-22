@@ -166,6 +166,13 @@ no running sum to replay. Each step rereads its whole read window, and
 `extended_rate` is about half the CPU of `rate(x[5m] anchored)` over an hour
 of 1000 series.
 
+Over a selection that declares `histograms`, the same walk runs on the ordinals
+of the samples of both kinds, without a `Sweep`, and `range_histogram::evaluate`
+folds the samples they stand for. The histograms of the current window stay
+decoded, as do those of a released batch that a later window can reach, and
+`last_over_time` holds one. A fold charges the work budget for the buckets it
+reads.
+
 `offset` and `@` move window ends, which determine the answering block. Under
 `@`, every step shares one pinned sample window, so one block answers the
 whole grid and samples outside that window are not copied. Ordinary range
@@ -352,9 +359,10 @@ not a numerical expectation change.
 ## Non-goals
 
 Native histograms are read by selectors, the `histogram_*` functions, and the
-operators that scale them, pass them on, test for their presence or drop them as
-Prometheus does. Every other operator refuses them, as its kernel branches on
-f64: range functions, operators between two vectors, `sum`, `avg`, `topk`,
-`bottomk`, `quantile` and `count_values`. Series crossing partitions would
+range functions, and the operators that scale them, pass them on, test for their
+presence or drop them as Prometheus does. Every other operator refuses them, as its kernel branches on
+f64: `anchored` and `smoothed` selectors, a bare range selector, operators
+between two vectors, `sum`, `avg`, `topk`, `bottomk`, `quantile` and
+`count_values`. Series crossing partitions would
 require a distributed merge. This work adds neither aggregation fusion,
 cardinality tables nor runtime source validators.

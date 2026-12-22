@@ -16,6 +16,7 @@ use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::{collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use promql_model::histogram::FloatHistogram;
 use promql_parser::ast::LabelMatcher;
 
 #[derive(Debug)]
@@ -255,7 +256,10 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
     };
     SeriesStream {
         input: Some(input),
-        histograms: input_schema.index_of(HISTOGRAMS).is_ok(),
+        histograms: input_schema
+            .index_of(HISTOGRAMS)
+            .ok()
+            .and_then(|_| exec.kernel.histogram_use()),
         merged: None,
         schema: exec.schema(),
         fields,
@@ -1864,7 +1868,16 @@ fn wide_histograms(n: i64) -> Raw {
 }
 
 async fn run_within(source: &Raw, range: &RangeQuery, limit: usize) -> Result<Vec<RecordBatch>> {
-    let physical = plan(source, "{pod=~\".*\"}", range).await;
+    run_query_within(source, "{pod=~\".*\"}", range, limit).await
+}
+
+async fn run_query_within(
+    source: &Raw,
+    query: &str,
+    range: &RangeQuery,
+    limit: usize,
+) -> Result<Vec<RecordBatch>> {
+    let physical = plan(source, query, range).await;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)))
         .build_arc()
@@ -1893,6 +1906,29 @@ async fn histograms_the_selector_passes_are_let_go() {
         let batches = run_within(&source, &range, 24 * one).await.unwrap();
         assert_eq!(batches.len(), 1, "{range:?}");
     }
+}
+
+/// A range function holds its window, not the series, and what it computes is
+/// charged.
+#[tokio::test]
+async fn a_range_function_holds_the_histograms_of_its_window() {
+    const SAMPLES_READ: i64 = 200;
+    let source = wide_histograms(SAMPLES_READ);
+    let one = HISTOGRAM_BUCKETS * 8;
+    // A float a step, from four histograms.
+    let query = "resets({pod=~\".*\"}[4ms])";
+    let range = RangeQuery::new(0, SAMPLES_READ - 1, 1);
+    let batches = run_query_within(&source, query, &range, 24 * one).await;
+    assert_eq!(batches.unwrap().len(), 1);
+    // A histogram a step.
+    let query = "sum_over_time({pod=~\".*\"}[4ms])";
+    let held = SAMPLES_READ as usize * one;
+    let error = run_query_within(&source, query, &range, held / 2).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("Resources exhausted"), "{error}");
+    run_query_within(&source, query, &range, held * 8)
+        .await
+        .unwrap();
 }
 
 /// Histograms that are answers are charged: a pool that cannot hold them

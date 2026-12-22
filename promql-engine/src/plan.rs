@@ -793,9 +793,9 @@ impl Planner<'_> {
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
-        let reads_histograms = matches!(kernel, Kernel::Selector(_));
+        let reads_histograms = kernel.histogram_use().is_some();
         let (builder, label_names, histograms) = self.scan(vs, hints, reads_histograms).await?;
-        let histograms = histograms && pick == selector::Pick::Value;
+        let histograms = histograms && kernel.answers_histograms();
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         let (labels_expr, label_names, marked) = match pick {
@@ -1821,25 +1821,31 @@ impl Planner<'_> {
                 ..above
             },
         );
-        let (builder, input_names, _) = self.scan(vs, hints, false).await?;
+        let kernel = Kernel::Range(op);
+        let reads_histograms = kernel.histogram_use().is_some();
+        let (builder, input_names, histograms) = self.scan(vs, hints, reads_histograms).await?;
+        let histograms = histograms && kernel.answers_histograms();
         let drops_metric_name = op.drops_metric_name();
-        let eval = SeriesEval::try_new(builder.build()?, Kernel::Range(op), params)?.into_plan();
+        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         if !drops_metric_name {
             return Ok(Planned {
-                histograms: false,
-                plan: builder.project(canonical(col(LABELS)))?.build()?,
+                histograms,
+                plan: builder
+                    .project(with_histograms(canonical(col(LABELS)), histograms))?
+                    .build()?,
                 label_names: input_names,
                 marked: false,
             });
         }
         let (labels_expr, label_names, marked) =
             drop_name::mark(&input_names, self.reads(above.reads));
+        let columns = canonical(labels_expr.alias(LABELS));
         let plan = builder
-            .project(canonical(labels_expr.alias(LABELS)))?
+            .project(with_histograms(columns, histograms))?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms,
             plan,
             label_names,
             marked,
@@ -2302,14 +2308,14 @@ mod tests {
         let range = RangeQuery::new(0, 60_000, 30_000);
         let source = Histograms(crate::histogram::histograms_type());
         for query in [
-            "rate(x[5m])",
-            "absent_over_time(x[5m])",
+            "rate(x[5m] smoothed)",
+            "changes(x[5m] anchored)",
             "x smoothed",
             "sum(x)",
             "avg by (pod) (-x)",
             "x + (x)",
             "x and x",
-            "abs(rate(x[5m]))",
+            "sum(rate(x[5m]))",
         ] {
             let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
                 .parse_expr(query)

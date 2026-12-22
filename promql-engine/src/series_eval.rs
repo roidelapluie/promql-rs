@@ -23,7 +23,6 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, Phy
 use crate::buffer::Kernel;
 use crate::histogram::HISTOGRAMS;
 use crate::params::Params;
-use crate::selector::Pick;
 use crate::series::{BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
 
 pub(crate) mod exec;
@@ -35,13 +34,13 @@ mod state;
 pub(crate) fn evaluated_columns(kernel: Kernel, histograms: bool) -> Result<Vec<&'static str>> {
     let mut columns = vec![LABELS, SAMPLES, BLOCK_START, BLOCK_END];
     if histograms {
-        match kernel {
-            Kernel::Selector(Pick::Value) => columns.push(HISTOGRAMS),
-            // The time of a sample is a float, whatever the sample is.
-            Kernel::Selector(Pick::Timestamp) => {}
-            Kernel::Range(op) => {
-                return internal_err!("{op:?} planned over native histograms, which it cannot read")
-            }
+        if kernel.histogram_use().is_none() {
+            return internal_err!(
+                "{kernel:?} planned over native histograms, which it cannot read"
+            );
+        }
+        if kernel.answers_histograms() {
+            columns.push(HISTOGRAMS);
         }
     }
     Ok(columns)

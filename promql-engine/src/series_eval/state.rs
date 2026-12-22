@@ -21,6 +21,7 @@ use datafusion::arrow::{
 use datafusion::common::{DataFusionError, Result};
 
 use crate::buffer::{BufferedSeriesIterator, EvalContext, PushCursor, WorkBudget};
+use crate::range::{Answers, Fold, Window};
 use crate::series::SamplesBuilder;
 
 #[cfg(test)]
@@ -152,6 +153,25 @@ pub(crate) fn emit_label_rows<'a>(
     Ok(Arc::new(StructArray::try_new(fields, columns, None)?))
 }
 
+/// Answers whose windows are folded by the owner of the samples.
+struct Folded<'a, F> {
+    out: &'a mut SingleSeriesSamples,
+    fold: F,
+}
+
+impl<F> Answers for Folded<'_, F>
+where
+    F: FnMut(Fold, &Window, &mut WorkBudget) -> Option<f64>,
+{
+    fn push(&mut self, t: i64, v: f64) {
+        self.out.push(t, v);
+    }
+
+    fn fold(&mut self, fold: Fold, w: &Window, budget: &mut WorkBudget) -> Option<f64> {
+        (self.fold)(fold, w, budget)
+    }
+}
+
 impl SeriesFold {
     pub(crate) fn new(context: &EvalContext) -> Self {
         Self {
@@ -206,6 +226,22 @@ impl SeriesFold {
         )
     }
 
+    /// Like [`push_budgeted`](Self::push_budgeted), but `fold` computes the
+    /// value of a window.
+    pub(crate) fn push_folding(
+        &mut self,
+        context: &EvalContext,
+        ts: &[i64],
+        vs: &[f64],
+        cursor: &mut PushCursor,
+        budget: &mut WorkBudget,
+        fold: impl FnMut(Fold, &Window, &mut WorkBudget) -> Option<f64>,
+    ) -> bool {
+        let out = &mut self.out;
+        let iterator = self.iterator.as_mut().expect("open fold");
+        iterator.push_budgeted(context, ts, vs, cursor, budget, Folded { out, fold })
+    }
+
     pub(crate) fn finish_output_budgeted(
         &mut self,
         context: &EvalContext,
@@ -215,6 +251,25 @@ impl SeriesFold {
         self.iterator.as_mut().is_none_or(|iterator| {
             iterator.close_budgeted(context, budget, |t, v| output.push(t, v))
         })
+    }
+
+    /// [`finish_output_budgeted`](Self::finish_output_budgeted) after
+    /// [`push_folding`](Self::push_folding).
+    pub(crate) fn finish_folding(
+        &mut self,
+        context: &EvalContext,
+        budget: &mut WorkBudget,
+        fold: impl FnMut(Fold, &Window, &mut WorkBudget) -> Option<f64>,
+    ) -> bool {
+        let out = &mut self.out;
+        self.iterator
+            .as_mut()
+            .is_none_or(|iterator| iterator.close_budgeted(context, budget, Folded { out, fold }))
+    }
+
+    /// See [`BufferedSeriesIterator::live`].
+    pub(crate) fn live(&self) -> &[f64] {
+        self.iterator.as_ref().map_or(&[], |it| it.live())
     }
 
     /// See [`BufferedSeriesIterator::latest`]. `None` once the input is

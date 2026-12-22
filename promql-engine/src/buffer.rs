@@ -26,7 +26,7 @@
 
 use crate::extended::advance_extended;
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, RangeOp, Sweep};
+use crate::range::{advance_predict_linear, advance_range, Answers, Func, RangeOp, Sweep};
 use crate::selector::{advance_selector, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
@@ -84,6 +84,59 @@ pub(crate) enum Kernel {
     Range(RangeOp),
 }
 
+/// What a kernel needs of the native histograms in a selection. It walks the
+/// ordinals of the samples in place of their values, see
+/// [`EvalContext::over_ordinals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistogramUse {
+    /// Nothing: it answers from when samples are and which are stale.
+    Presence,
+    /// It answers with the sample it picks.
+    Pick,
+    /// It computes a sample from its window, a histogram where `answers`.
+    Fold { answers: bool },
+}
+
+impl Kernel {
+    /// `None` for a kernel that cannot read histograms.
+    pub(crate) fn histogram_use(self) -> Option<HistogramUse> {
+        Some(match self {
+            Kernel::Selector(Pick::Value) => HistogramUse::Pick,
+            Kernel::Selector(Pick::Timestamp) => HistogramUse::Presence,
+            Kernel::Range(RangeOp::Func(func)) => match func {
+                Func::CountOverTime | Func::PresentOverTime => HistogramUse::Presence,
+                Func::LastOverTime => HistogramUse::Pick,
+                Func::Rate
+                | Func::Increase
+                | Func::Delta
+                | Func::Irate
+                | Func::Idelta
+                | Func::SumOverTime
+                | Func::AvgOverTime => HistogramUse::Fold { answers: true },
+                Func::Changes
+                | Func::Resets
+                | Func::MinOverTime
+                | Func::MaxOverTime
+                | Func::StddevOverTime
+                | Func::StdvarOverTime
+                | Func::Deriv => HistogramUse::Fold { answers: false },
+            },
+            Kernel::Range(RangeOp::PredictLinear(_)) => HistogramUse::Fold { answers: false },
+            Kernel::Range(RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_)) => {
+                return None
+            }
+        })
+    }
+
+    /// Whether it may answer with a histogram, given a selection of some.
+    pub(crate) fn answers_histograms(self) -> bool {
+        matches!(
+            self.histogram_use(),
+            Some(HistogramUse::Pick | HistogramUse::Fold { answers: true })
+        )
+    }
+}
+
 /// Immutable configuration belongs to the block, not to each series. The
 /// cached count changes only together with its grid.
 #[derive(Debug)]
@@ -91,6 +144,7 @@ pub(crate) struct EvalContext {
     kernel: Kernel,
     params: Params,
     steps: i128,
+    ordinals: bool,
 }
 
 impl EvalContext {
@@ -99,6 +153,17 @@ impl EvalContext {
             kernel,
             params,
             steps: step_count(params.start_ms, params.end_ms, params.step_ms),
+            ordinals: false,
+        }
+    }
+
+    /// The same for an owner that pushes the ordinals of samples in place of
+    /// their values, stale markers excepted. Then no kernel may compare
+    /// values, as a [`Sweep`] does.
+    pub(crate) fn over_ordinals(self) -> Self {
+        Self {
+            ordinals: true,
+            ..self
         }
     }
 
@@ -198,12 +263,12 @@ impl BufferedSeriesIterator {
         vs: &[f64],
         cursor: &mut PushCursor,
         budget: &mut WorkBudget,
-        mut emit: impl FnMut(i64, f64),
+        mut answers: impl Answers,
     ) -> bool {
         debug_assert_eq!(ts.len(), vs.len());
         match &mut self.state {
             SeriesState::Window(window) => {
-                return window.push(context, ts, vs, cursor, budget, &mut emit);
+                return window.push(context, ts, vs, cursor, budget, &mut answers);
             }
             SeriesState::Candidate { sample, last_t } => {
                 if !budget.take() {
@@ -255,11 +320,11 @@ impl BufferedSeriesIterator {
         &mut self,
         context: &EvalContext,
         budget: &mut WorkBudget,
-        mut emit: impl FnMut(i64, f64),
+        mut answers: impl Answers,
     ) -> bool {
         match &mut self.state {
             SeriesState::Window(window) => {
-                return window.close(context, budget, &mut emit);
+                return window.close(context, budget, &mut answers);
             }
             SeriesState::Candidate { sample, last_t } => {
                 if !budget.take() {
@@ -272,7 +337,7 @@ impl BufferedSeriesIterator {
                         let Kernel::Selector(pick) = context.kernel() else {
                             unreachable!("candidate belongs to a selector");
                         };
-                        emit(context.params().start_ms, pick.of(t, v));
+                        answers.push(context.params().start_ms, pick.of(t, v));
                     }
                 }
                 *last_t = None;
@@ -281,16 +346,28 @@ impl BufferedSeriesIterator {
         true
     }
 
-    /// The value of the only buffered sample a later selector step can still
-    /// pick, once a push has returned true. Every ready step has then been
+    /// The value of the only buffered sample a later step can still pick,
+    /// for a kernel that picks the last of its window, once a push has returned true. Every ready step has then been
     /// answered, so the next one looks past all of the buffer and picks its
     /// last sample, or a later one.
     pub(crate) fn latest(&self, context: &EvalContext) -> Option<f64> {
-        debug_assert!(matches!(context.kernel(), Kernel::Selector(_)));
+        debug_assert!(!matches!(
+            context.kernel().histogram_use(),
+            None | Some(HistogramUse::Fold { .. })
+        ));
         match &self.state {
             SeriesState::Window(w) if w.next_step >= context.steps() => None,
             SeriesState::Window(w) => w.vs.last().copied(),
             SeriesState::Candidate { sample, .. } => sample.map(|(_, v)| v),
+        }
+    }
+
+    /// The values of the buffered samples a later step may still read, once a
+    /// push has returned true.
+    pub(crate) fn live(&self) -> &[f64] {
+        match &self.state {
+            SeriesState::Window(w) => &w.vs[w.lo - w.base..],
+            SeriesState::Candidate { .. } => &[],
         }
     }
 
@@ -306,7 +383,7 @@ impl BufferedSeriesIterator {
 impl WindowBuffer {
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
-            Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
+            Kernel::Range(RangeOp::Func(func)) if !context.ordinals => Sweep::new(func),
             Kernel::Range(_) | Kernel::Selector(_) => None,
         };
         Self {
@@ -329,7 +406,7 @@ impl WindowBuffer {
         vs: &[f64],
         cursor: &mut PushCursor,
         budget: &mut WorkBudget,
-        emit: &mut impl FnMut(i64, f64),
+        answers: &mut impl Answers,
     ) -> bool {
         let Some(&last) = ts.last() else {
             return true;
@@ -355,7 +432,7 @@ impl WindowBuffer {
         loop {
             // Do not ingest another allowance while a ready step is suspended.
             if self.ready(context) {
-                self.advance_buffered(context, budget, emit);
+                self.advance_buffered(context, budget, answers);
                 self.reduce_delta();
                 if self.next_step >= context.steps() {
                     self.retire_history();
@@ -412,7 +489,7 @@ impl WindowBuffer {
                 // returning: ordinals survive the change of backing storage.
                 debug_assert_eq!(self.lo, self.base);
                 debug_assert_eq!(self.hi, self.base);
-                self.advance(context, slice_ts, slice_vs, budget, emit);
+                self.advance(context, slice_ts, slice_vs, budget, answers);
                 if self.next_step >= context.steps() {
                     self.retire_history();
                 } else {
@@ -446,12 +523,12 @@ impl WindowBuffer {
         &mut self,
         context: &EvalContext,
         budget: &mut WorkBudget,
-        emit: &mut impl FnMut(i64, f64),
+        answers: &mut impl Answers,
     ) -> bool {
         // A pinned value may still need repetition after history is retired.
         if !self.ts.is_empty() || self.pinned_value.is_some() {
             self.last_t = Some(i64::MAX);
-            self.advance_buffered(context, budget, emit);
+            self.advance_buffered(context, budget, answers);
             self.reduce_delta();
             if self.ready(context) {
                 return false;
@@ -485,17 +562,22 @@ impl WindowBuffer {
         ts: &[i64],
         vs: &[f64],
         budget: &mut WorkBudget,
-        emit: &mut impl FnMut(i64, f64),
+        answers: &mut impl Answers,
     ) {
         match context.kernel() {
-            Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
+            Kernel::Selector(pick) => {
+                let emit = |t, v| answers.push(t, v);
+                advance_selector(self, context, ts, vs, pick, budget, emit)
+            }
             Kernel::Range(RangeOp::Func(func)) => {
-                advance_range(self, context, ts, vs, func, budget, emit)
+                advance_range(self, context, ts, vs, func, budget, answers)
             }
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
-                advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
+                let seconds = f64::from_bits(seconds);
+                advance_predict_linear(self, context, ts, vs, seconds, budget, answers)
             }
             Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
+                let emit = |t, v| answers.push(t, v);
                 advance_extended(self, context, ts, vs, op, budget, emit)
             }
         }
@@ -507,10 +589,10 @@ impl WindowBuffer {
         &mut self,
         context: &EvalContext,
         budget: &mut WorkBudget,
-        emit: &mut impl FnMut(i64, f64),
+        answers: &mut impl Answers,
     ) {
         let (ts, vs) = (std::mem::take(&mut self.ts), std::mem::take(&mut self.vs));
-        self.advance(context, &ts, &vs, budget, emit);
+        self.advance(context, &ts, &vs, budget, answers);
         (self.ts, self.vs) = (ts, vs);
     }
 

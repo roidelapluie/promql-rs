@@ -2,7 +2,8 @@
 //! `instantValue` and the `*_over_time` functions in Prometheus's
 //! `promql/functions.go` and `engine.go` at 83962c35. [`crate::series_eval`]
 //! drives one ID's chunks; `advance_range` answers its block-local steps.
-//! Floats only; native histograms are a later slice.
+//! Floats only: [`crate::range_histogram`] folds a window that may hold native
+//! histograms, over the same walk.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -178,6 +179,48 @@ pub struct Window<'a> {
     pub range_ms: i64,
 }
 
+/// What a step computes from its window.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Fold {
+    Func(Func),
+    /// [`predict_linear`] by `seconds` from the evaluation timestamp `at`.
+    PredictLinear {
+        seconds: f64,
+        at: i64,
+    },
+}
+
+impl Fold {
+    /// Over a window of floats.
+    #[inline]
+    pub(crate) fn of(self, w: &Window) -> Option<f64> {
+        match self {
+            Fold::Func(func) => evaluate(func, w),
+            Fold::PredictLinear { seconds, at } => predict_linear(w, seconds, at),
+        }
+    }
+}
+
+/// Where a range kernel sends its answers. A closure takes them as they are;
+/// an owner whose window values stand for something else also folds them.
+pub(crate) trait Answers {
+    fn push(&mut self, t: i64, v: f64);
+
+    /// The value of one window. The caller charges the samples walked, so
+    /// `budget` is only for what a sample costs beyond that.
+    #[inline]
+    fn fold(&mut self, fold: Fold, w: &Window, _budget: &mut WorkBudget) -> Option<f64> {
+        fold.of(w)
+    }
+}
+
+impl<F: FnMut(i64, f64)> Answers for F {
+    #[inline]
+    fn push(&mut self, t: i64, v: f64) {
+        self(t, v)
+    }
+}
+
 /// Apply `func` to one window. `None` is "no sample at this step".
 pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
     if w.ts.is_empty() {
@@ -297,6 +340,19 @@ fn raw_increase(vs: &[f64], is_counter: bool) -> f64 {
 /// `extrapolatedRate` for floats without start timestamps, from
 /// `result` and the window's endpoints alone.
 fn extrapolated_rate(w: &Window, result: f64, is_counter: bool, is_rate: bool) -> Option<f64> {
+    Some(result * extrapolation_factor(w, w.vs[0], result, is_counter, is_rate)?)
+}
+
+/// What `extrapolatedRate` multiplies the increase over the window by.
+/// `first` and `increase` are those of the float, or of a histogram's count.
+#[inline]
+pub(crate) fn extrapolation_factor(
+    w: &Window,
+    first: f64,
+    increase: f64,
+    is_counter: bool,
+    is_rate: bool,
+) -> Option<f64> {
     let n = w.ts.len();
     let (first_t, last_t) = (w.ts[0], w.ts[n - 1]);
 
@@ -323,8 +379,8 @@ fn extrapolated_rate(w: &Window, result: f64, is_counter: bool, is_rate: bool) -
     if is_counter {
         // Never extrapolate a counter below zero.
         let mut duration_to_zero = duration_to_start;
-        if result > 0.0 && w.vs[0] >= 0.0 {
-            duration_to_zero = sampled_interval * (w.vs[0] / result);
+        if increase > 0.0 && first >= 0.0 {
+            duration_to_zero = sampled_interval * (first / increase);
         }
         if duration_to_zero < duration_to_start {
             duration_to_start = duration_to_zero;
@@ -342,7 +398,7 @@ fn extrapolated_rate(w: &Window, result: f64, is_counter: bool, is_rate: bool) -
     if is_rate {
         factor /= w.range_ms as f64 / 1000.0;
     }
-    Some(result * factor)
+    Some(factor)
 }
 
 /// `instantValue`: the last two samples.
@@ -545,7 +601,7 @@ impl Sweep {
 ///
 /// `ts`/`vs` are the series' samples from ordinal `it.base` on and must
 /// already be free of StaleNaN entries, and a `Sweep`, if any, must have
-/// seen only this series. `emit` receives `(step_timestamp, value)` in
+/// seen only this series. `answers` receives `(step_timestamp, value)` in
 /// step order, each step at most once.
 pub(crate) fn advance_range(
     it: &mut WindowBuffer,
@@ -554,7 +610,7 @@ pub(crate) fn advance_range(
     vs: &[f64],
     func: Func,
     budget: &mut WorkBudget,
-    mut emit: impl FnMut(i64, f64),
+    answers: &mut impl Answers,
 ) {
     let WindowBuffer {
         sweep,
@@ -599,13 +655,13 @@ pub(crate) fn advance_range(
         let value = *pinned_value.get_or_insert_with(|| {
             let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
             let h = ts.partition_point(|t| *t <= range_end);
-            let value = evaluate(func, &window(l, h, range_end));
+            let value = answers.fold(Fold::Func(func), &window(l, h, range_end), budget);
             budget.account_kernel(func.value_work(h - l));
             value
         });
         while *next_step < steps && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
+                answers.push(context.step_at(*next_step), v);
             }
             *next_step += 1;
         }
@@ -645,8 +701,8 @@ pub(crate) fn advance_range(
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = evaluate(func, &window(l, h, range_end)) {
-                    emit(step, v);
+                if let Some(v) = answers.fold(Fold::Func(func), &window(l, h, range_end), budget) {
+                    answers.push(step, v);
                 }
                 budget.account_kernel(func.value_work(h - l));
                 next += 1;
@@ -682,7 +738,7 @@ pub(crate) fn advance_range(
                     break;
                 }
                 if let Some(v) = sweep.value(&window(l, h, range_end), base + l) {
-                    emit(step, v);
+                    answers.push(step, v);
                 }
                 budget.account_kernel(sweep.value_work());
                 next += 1;
@@ -706,7 +762,7 @@ pub(crate) fn advance_predict_linear(
     vs: &[f64],
     seconds: f64,
     budget: &mut WorkBudget,
-    mut emit: impl FnMut(i64, f64),
+    answers: &mut impl Answers,
 ) {
     let WindowBuffer {
         base,
@@ -747,8 +803,9 @@ pub(crate) fn advance_predict_linear(
             if !budget.take() {
                 return;
             }
-            if let Some(value) = predict_linear(&w, seconds, step) {
-                emit(step, value);
+            let fold = Fold::PredictLinear { seconds, at: step };
+            if let Some(value) = answers.fold(fold, &w, budget) {
+                answers.push(step, value);
             }
             budget.account_kernel(h - l);
             *next_step += 1;
@@ -785,8 +842,9 @@ pub(crate) fn advance_predict_linear(
         }
         // Intercept is the evaluation step, not `range_end`: with an
         // offset those differ, and upstream still passes `enh.Ts`.
-        if let Some(value) = predict_linear(&window(l, h, range_end), seconds, step) {
-            emit(step, value);
+        let fold = Fold::PredictLinear { seconds, at: step };
+        if let Some(value) = answers.fold(fold, &window(l, h, range_end), budget) {
+            answers.push(step, value);
         }
         budget.account_kernel(h - l);
         next += 1;
@@ -1383,7 +1441,7 @@ mod tests {
                 &bvs,
                 func,
                 &mut WorkBudget::new(usize::MAX),
-                |t, v| out.push((t, v)),
+                &mut |t, v| out.push((t, v)),
             );
             let dead = it.lo - it.base;
             it.ts.drain(..dead);
@@ -1399,7 +1457,7 @@ mod tests {
             &bvs,
             func,
             &mut WorkBudget::new(usize::MAX),
-            |t, v| out.push((t, v)),
+            &mut |t, v| out.push((t, v)),
         );
         out
     }

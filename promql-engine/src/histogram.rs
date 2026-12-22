@@ -28,9 +28,8 @@
 //! marker is a histogram whose `sum` is StaleNaN, as upstream marks one, so
 //! `sum` must keep its exact bits. Nothing is nullable.
 //!
-//! Only an instant selector reads the column so far. Planning any operator
-//! over a selection that carries it fails rather than answering from the
-//! floats alone.
+//! Planning an operator that cannot read the column over a selection that
+//! carries it fails rather than answering from the floats alone.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -449,7 +448,7 @@ impl<'a> HistogramsReader<'a> {
                 .collect()
         };
         let (positive, negative) = (h.column(6).as_struct(), h.column(7).as_struct());
-        Ok(FloatHistogram {
+        let h = FloatHistogram {
             counter_reset_hint: hint_from_u8(h.column(0).as_primitive::<UInt8Type>().value(i))?,
             schema: h.column(1).as_primitive::<Int32Type>().value(i),
             zero_threshold: f64_at(2),
@@ -461,7 +460,21 @@ impl<'a> HistogramsReader<'a> {
             positive_buckets: floats_at(positive.column(1)),
             negative_buckets: floats_at(negative.column(1)),
             custom_values: floats_at(h.column(8)).into(),
-        })
+        };
+        // Arithmetic walks the buckets by the spans.
+        for (spans, buckets) in [
+            (&h.positive_spans, &h.positive_buckets),
+            (&h.negative_spans, &h.negative_buckets),
+        ] {
+            let spanned: u64 = spans.iter().map(|s| u64::from(s.length)).sum();
+            if spanned != buckets.len() as u64 {
+                return Err(SeriesError::Invalid(format!(
+                    "a histogram's spans cover {spanned} buckets, it has {}",
+                    buckets.len()
+                )));
+            }
+        }
+        Ok(h)
     }
 }
 
@@ -531,6 +544,21 @@ impl Entries {
         self.samples * (8 + 5 * 8 + 4 + 1 + 5 * 4)
             + (self.positive_spans + self.negative_spans) * std::mem::size_of::<Span>()
             + (self.positive_buckets + self.negative_buckets + self.custom_values) * 8
+    }
+}
+
+/// A sample of either kind.
+pub(crate) enum Payload {
+    Float(f64),
+    Histogram(FloatHistogram),
+}
+
+impl Payload {
+    pub(crate) fn heap_size(&self) -> usize {
+        match self {
+            Payload::Float(_) => 0,
+            Payload::Histogram(h) => heap_size(h),
+        }
     }
 }
 
