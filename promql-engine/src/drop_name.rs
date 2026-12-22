@@ -19,6 +19,7 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, Volatility,
 };
 
+use crate::histogram::HISTOGRAMS;
 use crate::labels;
 use crate::matcher::METRIC_NAME;
 use crate::series::{self, LABELS, SAMPLES};
@@ -128,9 +129,13 @@ pub fn value(input: &[String], marked: bool) -> Expr {
 /// A group's mark, upstream's `groupedAggregation.dropName`: set if any
 /// member that answered was marked. Upstream decides it per step; one mark
 /// per output row cannot, so a range query takes it over the whole row.
-pub fn any_marked() -> Expr {
+pub fn any_marked(histograms: bool) -> Expr {
+    let answered = |column| cardinality(col(column)).gt(lit(0u64));
     max(get_field(col(LABELS), DROP_NAME))
-        .filter(cardinality(col(SAMPLES)).gt(lit(0u64)))
+        .filter(match histograms {
+            true => answered(SAMPLES).or(answered(HISTOGRAMS)),
+            false => answered(SAMPLES),
+        })
         .build()
         .expect("a filtered max is a well formed aggregate")
 }

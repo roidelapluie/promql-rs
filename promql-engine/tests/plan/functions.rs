@@ -293,6 +293,36 @@ fn label_join_over_a_selector() {
     assert_snapshot!("label_join_over_a_selector", case.plan(query), query);
 }
 
+/// Writing a label the input has can give two series one label set, and
+/// `abs` drops the histogram of the two. So the call merges them itself, but
+/// only over a selection that holds histograms.
+#[test]
+fn label_replace_merges_series_that_hold_histograms() {
+    let query = r#"abs(label_replace(latency, "instance", "x", "instance", ".*"))"#;
+    let both = Case::new(
+        AT_THE_SAMPLE,
+        &[
+            r#"latency{instance="a"} {{schema:0 sum:1 count:1 buckets:[1]}}"#,
+            r#"latency{instance="b"} 1"#,
+        ],
+    );
+    let floats = Case::new(AT_THE_SAMPLE, &[r#"latency{instance="b"} 1"#]);
+    assert_snapshot!(
+        "label_replace_over_native_histograms",
+        both.plan(query),
+        query
+    );
+    assert_snapshot!(
+        "label_replace_over_an_existing_label",
+        floats.plan(query),
+        query
+    );
+    // A new label keeps the series apart.
+    let query = r#"abs(label_replace(latency, "zone", "x", "instance", ".*"))"#;
+    let plan = both.plan(query);
+    assert!(!plan.contains("Aggregate"), "{plan}");
+}
+
 /// The buckets of a classic histogram are series that differ in `le` alone,
 /// so the aggregate groups by the other labels.
 #[test]

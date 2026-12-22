@@ -61,6 +61,7 @@ use crate::histogram_fn;
 use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::matrix;
+use crate::merge_series;
 use crate::params::{step_count, Params, Reach};
 use crate::range::{Boundary, Func, RangeOp};
 use crate::relabel;
@@ -1273,9 +1274,8 @@ impl Planner<'_> {
                 })
                 .collect(),
         );
-        // Upstream's `mergeSeriesWithSameLabelset` runs here and errors on
-        // a collision with shared timestamps; this engine defers it to
-        // `labelset::finalize`, so `count` above a collision counts both.
+        // A label the input lacks leaves distinct series distinct.
+        let may_collide = input.label_names.iter().any(|label| label == dst);
         let stage = self.stage(name);
         let plan = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
@@ -1284,12 +1284,51 @@ impl Planner<'_> {
                 input.histograms,
             ))?
             .build()?;
-        Ok(Planned {
+        let relabelled = Planned {
             histograms: input.histograms,
             plan,
             label_names,
             marked,
-        })
+        };
+        // Upstream's `mergeSeriesWithSameLabelset` runs here and errors on
+        // a collision with shared timestamps. Without histograms this engine
+        // defers it to `labelset::finalize`, so `count` above a collision
+        // counts both. With them the deferral would lose collisions: an
+        // operator above drops the samples of one kind.
+        match relabelled.histograms && may_collide {
+            true => self.merge_series(relabelled),
+            false => Ok(relabelled),
+        }
+    }
+
+    /// One row per label set and block, see [`merge_series`].
+    fn merge_series(&self, input: Planned) -> Result<Planned, EngineError> {
+        // Two series of one selection answer a step in the same block.
+        let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
+        let mut aggregates = vec![merge_series::call().alias(BOTH)];
+        // The mark is not a label: series that differ in it alone collide.
+        let keys: Vec<String> = input
+            .label_names
+            .iter()
+            .filter(|name| *name != DROP_NAME)
+            .cloned()
+            .collect();
+        group.extend(labels::group_exprs(&keys));
+        if drop_name::has_mark(&input.label_names) {
+            let mark = drop_name::any_marked(input.histograms);
+            aggregates.push(mark.alias(labels::group_alias(DROP_NAME)));
+        }
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .aggregate(group, aggregates)?
+            .project(vec![
+                labels::regroup(&input.label_names).alias(LABELS),
+                get_field(col(BOTH), SAMPLES).alias(SAMPLES),
+                col(BLOCK_START),
+                col(BLOCK_END),
+                get_field(col(BOTH), HISTOGRAMS).alias(HISTOGRAMS),
+            ])?
+            .build()?;
+        Ok(Planned { plan, ..input })
     }
 
     /// `-x` and `+x`: upstream's `UnaryExpr` arm of `eval`
@@ -1987,7 +2026,9 @@ impl Planner<'_> {
         let marked = keeps_metadata && input.marked;
         let mut label_names = keys;
         if keeps_metadata && drop_name::has_mark(&input.label_names) {
-            aggregates.push(drop_name::any_marked().alias(labels::group_alias(DROP_NAME)));
+            aggregates.push(
+                drop_name::any_marked(input.histograms).alias(labels::group_alias(DROP_NAME)),
+            );
             label_names = drop_name::with_mark(&label_names);
         }
         let mut columns = canonical(labels::regroup(&label_names).alias(LABELS));
@@ -2008,9 +2049,9 @@ impl Planner<'_> {
     }
 }
 
-/// The struct [`aggregate_histogram`] answers with. A name of its own: the
-/// optimizer moves field accesses through projections by name, and would take
-/// it for the list of the same name.
+/// The struct [`aggregate_histogram`] and [`merge_series`] answer with. A name
+/// of its own: the optimizer moves field accesses through projections by name,
+/// and would take it for the list of the same name.
 const BOTH: &str = "samples_and_histograms";
 
 /// The canonical columns with the one block [`Planner::scalar_series`]

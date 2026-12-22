@@ -327,7 +327,12 @@ ambiguous unlabelled result row. Async APIs require a Tokio runtime.
 ## Correctness and measurements
 
 `labelset::finalize` rejects equal output labels at the same evaluation timestamp;
-disjoint spans with equal labels remain valid. A shared borrowed row ordering
+disjoint spans with equal labels remain valid. Over a selection that declares
+`histograms`, `label_replace` and `label_join` writing a label the input has
+group by the new label set instead (`merge_series.rs`, after
+`mergeSeriesWithSameLabelset`): an operator above can drop the samples of one
+kind, and the result would not show the collision. Without `histograms` they stay
+a projection. A shared borrowed row ordering
 serves checks and ordinary output slicing. Disjoint time bounds avoid sample
 walks, and only connected overlapping spans use a borrowed-head heap. Explicit
 instant sorts use sorted indices for checking without reordering their output.

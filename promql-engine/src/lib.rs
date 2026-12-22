@@ -48,6 +48,7 @@ mod matcher;
 pub mod math; // benches/kernels.rs
 pub(crate) mod matrix;
 pub(crate) mod memory;
+mod merge_series;
 pub(crate) mod params;
 pub(crate) mod plan;
 mod quantile;

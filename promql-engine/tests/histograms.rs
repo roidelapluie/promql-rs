@@ -706,6 +706,159 @@ fn a_fill_stands_in_for_the_operand_it_names_under_group_right() {
     assert_eq!(got, [("a".to_owned(), 5.0), ("b".to_owned(), 3.0)]);
 }
 
+/// Two series that `label_replace` or `label_join` gives one label set, a
+/// sample of a kind each, in every layout.
+fn relabelled(series: [&str; 2], query: &str) -> Vec<Result<Vec<Series>, String>> {
+    let n = |n| NonZeroUsize::new(n).unwrap();
+    let source = || {
+        MemorySeriesSource::from_descriptions(
+            &series.map(|l| promql_parser::parse_series_desc(l).unwrap()),
+            30.0,
+        )
+    };
+    let blocks = NonZeroU64::new(45_000).unwrap();
+    let options = |delayed| EngineOptions::new().with_delayed_name_removal(delayed);
+    let mut out = Vec::new();
+    for source in [
+        source(),
+        source().chunked(0).rows_per_batch(n(1)),
+        source().chunked(0).blocks(blocks).partitions(n(3)),
+    ] {
+        for delayed in [false, true] {
+            for batch_size in [1, 8192] {
+                let execution = ExecutionOptions::new().with_batch_size(n(batch_size));
+                let engine = Engine::blocking_with_options(
+                    options(delayed).with_execution_options(execution),
+                )
+                .unwrap();
+                let batches = engine
+                    .range_query(&source, query, &RangeQuery::new(0, 60_000, 30_000))
+                    .map_err(|e| e.to_string());
+                out.push(batches.map(|b| series::coalesce(series::decode(&b).unwrap()).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// Upstream's `mergeSeriesWithSameLabelset` errors in the call, so it does not
+/// matter which of the two kinds the operator above would have dropped.
+/// Checked against Prometheus at ccdfcea8.
+#[test]
+fn a_float_and_a_histogram_under_one_label_set_are_an_error() {
+    let h = "{{schema:0 count:1 sum:1 buckets:[1]}}";
+    let series = [r#"m{x="f"} _ _ 1"#, &format!(r#"m{{x="h"}} {h}x2"#)];
+    for relabel in [
+        r#"label_replace(m, "x", "a", "x", ".*")"#,
+        r#"label_join(m, "x", "-")"#,
+    ] {
+        for above in [
+            "",
+            "abs",
+            "-",
+            "histogram_count",
+            "histogram_quantile",
+            "sum",
+            "count",
+            "max",
+            "timestamp",
+            "absent",
+        ] {
+            let query = match above {
+                "histogram_quantile" => format!("{above}(0.5, {relabel})"),
+                _ => format!("{above}({relabel})"),
+            };
+            for result in relabelled(series, &query) {
+                assert_eq!(
+                    result.expect_err(&query),
+                    "vector cannot contain metrics with the same labelset",
+                    "{query}"
+                );
+            }
+        }
+    }
+}
+
+/// At different timestamps the two are one series.
+#[test]
+fn a_float_and_a_histogram_apart_in_time_merge_under_one_label_set() {
+    let series = [
+        r#"m{x="f"} 1 stale 4"#,
+        r#"m{x="h"} _ {{schema:0 count:3 sum:2 buckets:[3]}} stale"#,
+    ];
+    let relabel = r#"label_replace(m, "x", "a", "x", ".*")"#;
+    for (query, want) in [
+        (format!("abs({relabel})"), vec![(0, 1.0), (60_000, 4.0)]),
+        (format!("histogram_count({relabel})"), vec![(30_000, 3.0)]),
+        (
+            format!("count({relabel})"),
+            vec![(0, 1.0), (30_000, 1.0), (60_000, 1.0)],
+        ),
+    ] {
+        for result in relabelled(series, &query) {
+            let result = result.unwrap();
+            let [one] = &result[..] else {
+                panic!("{query}: {result:?}")
+            };
+            let got: Vec<_> = one
+                .timestamps()
+                .iter()
+                .copied()
+                .zip(one.values().iter().copied())
+                .collect();
+            assert_eq!(got, want, "{query}");
+        }
+    }
+    for result in relabelled(series, relabel) {
+        let result = result.unwrap();
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(result[0].timestamps(), [0, 60_000]);
+        assert_eq!(result[0].values(), [1.0, 4.0]);
+        let [(30_000, h)] = result[0].histograms() else {
+            panic!("{result:?}")
+        };
+        assert_eq!((h.count, h.sum), (3.0, 2.0));
+    }
+}
+
+/// The mark of a name to drop stays with series that only have histograms.
+#[test]
+fn a_marked_histogram_loses_its_name() {
+    let h = "{{schema:0 count:1 sum:1 buckets:[1]}}";
+    let series = [1, 2]
+        .map(|a| promql_parser::parse_series_desc(&format!(r#"x{{a="{a}"}} {h}+{h}x4"#)).unwrap());
+    let source = MemorySeriesSource::from_descriptions(&series, 30.0);
+    let engine =
+        Engine::blocking_with_options(EngineOptions::new().with_delayed_name_removal(true))
+            .unwrap();
+    let query = |query: &str| {
+        let batches = engine
+            .range_query(&source, query, &RangeQuery::new(60_000, 60_000, 30_000))
+            .map_err(|e| e.to_string())?;
+        let mut labels: Vec<String> = series::decode(&batches)
+            .unwrap()
+            .iter()
+            .map(|s| s.labels().map(|(n, v)| format!("{n}={v} ")).collect())
+            .collect();
+        labels.sort();
+        Ok::<_, String>(labels)
+    };
+    let either = r#"x{a="1"} or rate(x{a="2"}[1m])"#;
+    assert_eq!(
+        query(&format!("sum by (__name__) ({either})")).unwrap(),
+        [""]
+    );
+    assert_eq!(
+        query(&format!(r#"label_replace({either}, "a", "9", "a", "1")"#)).unwrap(),
+        ["__name__=x a=9 ", "a=2 "]
+    );
+    // The names are still there for the call to compare.
+    assert_eq!(
+        query(&format!(r#"label_replace({either}, "a", "9", "a", ".*")"#)).unwrap_err(),
+        "vector cannot contain metrics with the same labelset"
+    );
+}
+
 /// Of the samples a group has at a step: the sum, or nothing if they are of
 /// both kinds or have both exponential and custom buckets.
 fn total(points: &[Point], averages: bool) -> Option<Point> {

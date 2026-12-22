@@ -38,7 +38,7 @@ use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
 use crate::{
     absent, aggregate, aggregate_histogram, binary, elementwise, histogram_fn, labels, matrix,
-    sort, to_scalar,
+    merge_series, sort, to_scalar,
 };
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
@@ -169,14 +169,16 @@ impl PreparedQuery {
 /// A failure out of DataFusion as the caller should read it.
 ///
 /// A UDAF has no way to fail but a `DataFusionError`, so the matching
-/// errors [`crate::binary`] raises arrive looking exactly like a bug in
-/// this crate. They are neither: Prometheus refuses the same query with
-/// the same words, so they are an answer. Named one by one rather than
-/// lifting every execution error, which would turn the next real bug
-/// into a query result.
+/// errors [`crate::binary`] raises and the collision [`crate::merge_series`]
+/// finds arrive looking exactly like a bug in this crate. They are neither:
+/// Prometheus refuses the same query with the same words, so they are an
+/// answer. Named one by one rather than lifting every execution error, which
+/// would turn the next real bug into a query result.
 fn lift(error: DataFusionError) -> EngineError {
     match error.find_root() {
-        DataFusionError::Execution(message) if binary::is_matching_error(message) => {
+        DataFusionError::Execution(message)
+            if binary::is_matching_error(message) || message == labelset::SAME_LABELSET =>
+        {
             EngineError::Query(message.clone())
         }
         _ => EngineError::from(error),
@@ -218,6 +220,7 @@ impl Engine {
         ctx.register_udf(labels::udf());
         ctx.register_udaf(aggregate::udaf());
         ctx.register_udaf(aggregate_histogram::udaf());
+        ctx.register_udaf(merge_series::udaf());
         ctx.register_udaf(absent::udaf());
         ctx.register_udaf(to_scalar::udaf());
         ctx.register_udf(elementwise::udf());

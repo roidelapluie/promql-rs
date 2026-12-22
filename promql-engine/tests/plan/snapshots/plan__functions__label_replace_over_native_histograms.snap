@@ -1,0 +1,15 @@
+---
+source: promql-engine/tests/plan/functions.rs
+expression: "abs(label_replace(latency, \"instance\", \"x\", \"instance\", \".*\"))"
+---
+Projection: labels{instance}, promql_elementwise(abs_2.samples, Utf8("abs"), Float64(NULL), Float64(NULL))
+  SubqueryAlias: abs_2
+    Projection: labels{__name__, instance}
+      SubqueryAlias: samples_1
+        Projection: labels{__name__: __group____name__, instance: __group__instance} AS labels, samples_and_histograms.samples AS samples, block_start, block_end, samples_and_histograms.histograms AS histograms
+          Aggregate: groupBy=[[block_start, block_end, labels.__name__ AS __group____name__, labels.instance AS __group__instance]], aggr=[[promql_merge_series(label_replace_0.samples, label_replace_0.histograms) AS samples_and_histograms]]
+            Projection: labels{__name__, instance: promql_label_replace(get_field(label_replace_0.labels, Utf8("instance")), get_field(label_replace_0.labels, Utf8("instance")), Utf8("^(?s:.*)$"), Utf8("x"))} AS labels, samples, block_start, block_end, histograms
+              SubqueryAlias: label_replace_0
+                Projection: labels, samples, block_start, block_end, histograms
+                  SeriesEval: vector_selector(samples, 0..600000 step 30s, lookback 5m) per series per block
+                    TableScan: latency
