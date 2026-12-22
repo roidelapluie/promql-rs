@@ -51,6 +51,8 @@ pub mod posrange;
 mod printer;
 pub mod token;
 
+pub use actions::go_parse_float;
+
 use lrlex::lrlex_mod;
 
 lrlex_mod!("lexer.l");

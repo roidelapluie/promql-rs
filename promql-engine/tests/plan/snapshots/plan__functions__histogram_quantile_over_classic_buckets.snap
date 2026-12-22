@@ -1,0 +1,9 @@
+---
+source: promql-engine/tests/plan/functions.rs
+expression: "histogram_quantile(0.9, latency_bucket)"
+---
+Projection: labels{instance: __group__instance}
+  Aggregate: groupBy=[[block_start, block_end, labels.__name__ AS __group____name__, labels.instance AS __group__instance]], aggr=[[promql_buckets(samples, get_field(labels, Utf8("le")), Utf8("histogram_quantile"), Float64(0.9), Float64(NULL)) AS samples]]
+    Projection: labels, samples, block_start, block_end
+      SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+        TableScan: latency_bucket

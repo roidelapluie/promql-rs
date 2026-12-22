@@ -1,0 +1,9 @@
+---
+source: promql-engine/tests/plan/functions.rs
+expression: histogram_count(latency)
+---
+Projection: labels{instance}, promql_histogram_value(histogram_count_0.histograms, Utf8("histogram_count"), Float64(NULL), Float64(NULL))
+  SubqueryAlias: histogram_count_0
+    Projection: labels, samples, block_start, block_end, histograms
+      SeriesEval: vector_selector(samples, 0..600000 step 30s, lookback 5m) per series per block
+        TableScan: latency

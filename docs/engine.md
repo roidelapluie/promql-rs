@@ -351,6 +351,7 @@ not a numerical expectation change.
 
 ## Non-goals
 
-Native histograms remain unsupported: kernels branch on f64. Series crossing
+Native histograms are read by selectors and the `histogram_*` functions; every
+other operator refuses them, as its kernel branches on f64. Series crossing
 partitions would require a distributed merge. This work adds neither
 aggregation fusion, cardinality tables nor runtime source validators.

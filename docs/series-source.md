@@ -246,8 +246,8 @@ concatenating every chunk to use that helper.
 
 ## Non-goals
 
-Native histograms beyond selectors, exemplars, metadata and dictionary labels remain
-deferred.
+Native histograms beyond selectors and the `histogram_*` functions, exemplars,
+metadata and dictionary labels remain deferred.
 A series crossing DataFusion partitions would require a distributed merge and
 is outside the contract. Downsampling/pre-aggregation hints do not specify a
 safe transformation. See [`engine.md`](engine.md) for evaluation, numerical

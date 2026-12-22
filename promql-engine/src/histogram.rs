@@ -379,6 +379,7 @@ pub(crate) struct HistogramsReader<'a> {
     offsets: &'a [i32],
     ts: &'a [i64],
     histograms: &'a StructArray,
+    counts: &'a [f64],
     sums: &'a [f64],
 }
 
@@ -401,6 +402,7 @@ impl<'a> HistogramsReader<'a> {
                 .as_primitive::<TimestampMillisecondType>()
                 .values(),
             histograms,
+            counts: histograms.column(4).as_primitive::<Float64Type>().values(),
             sums: histograms.column(5).as_primitive::<Float64Type>().values(),
         })
     }
@@ -412,6 +414,10 @@ impl<'a> HistogramsReader<'a> {
 
     pub(crate) fn timestamps(&self) -> &'a [i64] {
         self.ts
+    }
+
+    pub(crate) fn counts(&self) -> &'a [f64] {
+        self.counts
     }
 
     /// Sums, which also hold the stale marker.
@@ -448,7 +454,7 @@ impl<'a> HistogramsReader<'a> {
             schema: h.column(1).as_primitive::<Int32Type>().value(i),
             zero_threshold: f64_at(2),
             zero_count: f64_at(3),
-            count: f64_at(4),
+            count: self.counts[i],
             sum: self.sums[i],
             positive_spans: spans_at(positive.column(0)),
             negative_spans: spans_at(negative.column(0)),

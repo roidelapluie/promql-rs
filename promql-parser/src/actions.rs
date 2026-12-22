@@ -1387,8 +1387,9 @@ fn go_parse_int_base0(s: &str) -> Option<i64> {
     }
 }
 
-/// `strconv.ParseFloat(s, 64)` over what the lexers can hand it.
-fn go_parse_float(s: &str) -> Option<f64> {
+/// Go's `strconv.ParseFloat(s, 64)`; `None` for its syntax and range errors,
+/// and for hexadecimal floats, which it reads.
+pub fn go_parse_float(s: &str) -> Option<f64> {
     let (negative, body) = split_sign(s);
     let signed = |v: f64| if negative { -v } else { v };
     let lower = body.to_ascii_lowercase();

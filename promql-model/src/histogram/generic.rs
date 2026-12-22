@@ -272,7 +272,7 @@ fn go_frexp(x: f64) -> (f64, i32) {
 /// Go's `math.Log2`. Exact for powers of two, like Go; `f64::log2` is not
 /// guaranteed to be. The `ln` it relies on may still differ from Go's by an
 /// ulp.
-fn go_log2(x: f64) -> f64 {
+pub fn go_log2(x: f64) -> f64 {
     let (frac, exp) = go_frexp(x);
     // Make sure exact powers of two give an exact answer.
     // Don't depend on Log(0.5)*(1/Ln2)+exp being exactly exp-1.

@@ -310,3 +310,130 @@ fn a_stale_histogram_ends_the_series() {
         assert_eq!(steps, [0, 10, 40, 50], "{query}");
     }
 }
+
+/// Two classic histograms, native ones, and one that is both for a while.
+fn buckets_source() -> MemorySeriesSource {
+    let native = "{{schema:0 sum:9 count:6 buckets:[2 2 2]}}";
+    let mut lines = vec![
+        format!(r#"h{{pod="native"}} {native}x9"#),
+        // Both kinds from the fourth sample to the sixth.
+        format!(r#"h{{pod="both"}} _x2 {native}x2 stale"#),
+        // No bucket: upstream ignores them, with a warning.
+        r#"h{pod="classic"} 1x9"#.to_string(),
+        r#"h{pod="classic", le="big"} 1x9"#.to_string(),
+        r#"h{pod="classic", le="NaN"} 1x9"#.to_string(),
+    ];
+    for (pod, k) in [("both", 1), ("classic", 1), ("other", 3)] {
+        for (le, count) in [("1", 2), ("2", 4), ("4", 6), ("+Inf", 8)] {
+            let n = count * k;
+            lines.push(format!(r#"h{{pod="{pod}", le="{le}"}} {n}+{n}x9"#));
+        }
+    }
+    let lines: Vec<_> = lines
+        .iter()
+        .map(|l| promql_parser::parse_series_desc(l).unwrap())
+        .collect();
+    MemorySeriesSource::from_descriptions(&lines, INTERVAL_MS as f64 / 1000.0)
+}
+
+/// The buckets of a histogram meet across batches and partitions, and with
+/// them the native histogram of the same labels.
+#[test]
+fn bucket_functions_answer_alike_for_every_layout() {
+    let n = |n| NonZeroUsize::new(n).unwrap();
+    let blocks = NonZeroU64::new(100_000).unwrap();
+    let chunked = || buckets_source().chunked(70_000).rows_per_batch(n(1));
+    let sources = [
+        buckets_source(),
+        chunked(),
+        chunked().blocks(blocks).partitions(n(3)),
+        chunked().partitions(n(3)),
+    ];
+    let range = RangeQuery {
+        lookback_ms: INTERVAL_MS,
+        ..RangeQuery::new(0, 270_000, INTERVAL_MS)
+    };
+    let steps = |of: std::ops::Range<i64>| of.map(|i| i * INTERVAL_MS).collect::<Vec<_>>();
+    // Per pod, the steps with an answer, and the answer, the same at each.
+    let both: Vec<i64> = [steps(0..2), steps(5..10)].concat();
+    let cases = [
+        // Rank 4 of 8 is the end of the second bucket; rank 3 of 6 is half of
+        // (1, 2], on a logarithmic scale.
+        ("histogram_quantile(0.5, h)", 2.0, 2f64.sqrt()),
+        ("histogram_fraction(0, 2, h)", 0.5, 4.0 / 6.0),
+    ];
+    for (query, classic, native) in cases {
+        let want = [
+            ("both", both.clone(), classic),
+            ("classic", steps(0..10), classic),
+            ("native", steps(0..10), native),
+            ("other", steps(0..10), classic),
+        ];
+        for (i, source) in sources.iter().enumerate() {
+            for batch_size in [1, 8192] {
+                let batches = engine(batch_size).range_query(source, query, &range);
+                let mut got = series::coalesce(series::decode(&batches.unwrap()).unwrap()).unwrap();
+                got.sort_by(|a, b| a.label("pod").cmp(b.label("pod")));
+                assert_eq!(got.len(), want.len(), "{query}, source {i}");
+                for (got, (pod, at, value)) in got.iter().zip(&want) {
+                    let context = format!("{query}, source {i}, {pod}, batches of {batch_size}");
+                    assert_eq!(
+                        got.labels().collect::<Vec<_>>(),
+                        [("pod", *pod)],
+                        "{context}"
+                    );
+                    assert_eq!(got.timestamps(), at, "{context}");
+                    for v in got.values() {
+                        assert!((v - value).abs() < 1e-12, "{context}: {v}, not {value}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `histogram_count` and its like read histograms and nothing else.
+#[test]
+fn functions_of_a_histogram_skip_floats() {
+    for (query, of) in [
+        (
+            "histogram_count(x)",
+            (|h| h.count) as fn(&FloatHistogram) -> f64,
+        ),
+        ("histogram_sum(x)", |h| h.sum),
+        ("histogram_avg(x)", |h| h.sum / h.count),
+    ] {
+        for (layout, source) in layouts() {
+            for range in ranges() {
+                let mut want = lookback(&range, |_, p| p.clone());
+                for (_, points) in &mut want {
+                    points.retain(|(_, p)| matches!(p, Point::Histogram(_)));
+                    for (_, p) in points {
+                        if let Point::Histogram(h) = p {
+                            *p = Point::Float(of(h).to_bits());
+                        }
+                    }
+                }
+                want.retain(|(_, points)| !points.is_empty());
+                let batches = engine(8192).range_query(&source, query, &range).unwrap();
+                let got = series::coalesce(series::decode(&batches).unwrap()).unwrap();
+                assert_eq!(answer(&got), want, "{query}, {layout}, {range:?}");
+            }
+        }
+    }
+    let range = RangeQuery::new(0, 600_000, 30_000);
+    let floats = engine(8192).range_query(&source(), "histogram_count(y)", &range);
+    assert!(series::decode(&floats.unwrap()).unwrap().is_empty());
+}
+
+/// Upstream would answer for it under its own labels, `le` included.
+#[test]
+fn a_native_histogram_with_a_bucket_label_is_refused() {
+    let line = r#"h{le="1"} {{schema:0 sum:1 count:1 buckets:[1]}}"#;
+    let source = MemorySeriesSource::from_descriptions(
+        &[promql_parser::parse_series_desc(line).unwrap()],
+        1.0,
+    );
+    let refused = engine(8192).instant_query(&source, "histogram_quantile(0.5, h)", 0);
+    assert!(refused.unwrap_err().to_string().contains("`le` label"));
+}

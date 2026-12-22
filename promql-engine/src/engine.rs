@@ -36,7 +36,9 @@ pub use crate::plan::RangeQuery;
 use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
-use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_scalar};
+use crate::{
+    absent, aggregate, binary, elementwise, histogram_fn, labels, matrix, sort, to_scalar,
+};
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
 /// one field each, under a name that follows upstream's.
@@ -217,6 +219,8 @@ impl Engine {
         ctx.register_udaf(absent::udaf());
         ctx.register_udaf(to_scalar::udaf());
         ctx.register_udf(elementwise::udf());
+        ctx.register_udf(histogram_fn::value_udf());
+        ctx.register_udaf(histogram_fn::buckets_udaf());
         ctx.register_udf(matrix::udf());
         ctx.register_udaf(binary::udaf());
         ctx.register_udf(binary::unnested_udf());

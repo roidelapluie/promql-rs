@@ -40,6 +40,7 @@ pub(crate) mod explain;
 mod extended;
 pub(crate) mod function;
 pub mod histogram;
+pub(crate) mod histogram_fn;
 pub(crate) mod labels;
 mod labelset;
 mod matcher;
@@ -48,6 +49,7 @@ pub(crate) mod matrix;
 pub(crate) mod memory;
 pub(crate) mod params;
 pub(crate) mod plan;
+mod quantile;
 pub mod range; // benches/kernels.rs
 pub(crate) mod relabel;
 pub(crate) mod scalar;

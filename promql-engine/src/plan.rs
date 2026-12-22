@@ -55,6 +55,7 @@ use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
 use crate::error::EngineError;
 use crate::histogram::HISTOGRAMS;
+use crate::histogram_fn;
 use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::matrix;
@@ -864,6 +865,9 @@ impl Planner<'_> {
         if let Some(func) = elementwise::Func::parse(name) {
             return self.elementwise(call, func, above).await;
         }
+        if let Some(func) = histogram_fn::Func::parse(name) {
+            return self.histogram_function(call, func, above).await;
+        }
         if let Some(func) = sort::Func::parse(name) {
             return self.sort(call, func).await;
         }
@@ -1018,6 +1022,102 @@ impl Planner<'_> {
                 col(BLOCK_START),
                 col(BLOCK_END),
             ])?
+            .build()?;
+        Ok(Planned {
+            histograms: false,
+            plan,
+            label_names,
+            marked,
+        })
+    }
+
+    /// A function that reads histograms and answers with floats. The ones that
+    /// take the bucket series of classic histograms as well go through
+    /// [`Planner::buckets`]; to the others a float is no histogram, and has no
+    /// answer.
+    async fn histogram_function(
+        &mut self,
+        call: &Call,
+        func: histogram_fn::Func,
+        above: Above<'_>,
+    ) -> Result<Planned, EngineError> {
+        let (vector, scalars) = call.args.split_last().expect("check_call holds the arity");
+        let mut args = [None; 2];
+        for (arg, scalar) in args.iter_mut().zip(scalars) {
+            *arg = Some(self.constant(scalar, &format!("the {} function", func.as_str()))?);
+        }
+        if func.reads_classic() {
+            return self.buckets(vector, func, args, above).await;
+        }
+        let above = Above {
+            func: Some(func.as_str()),
+            ..above
+        };
+        let input = self.any_expr(vector, above).await?;
+        let (labels_expr, label_names, marked) =
+            drop_name::mark(&input.label_names, self.reads(above.reads));
+        let stage = self.stage(func.as_str());
+        let builder = LogicalPlanBuilder::from(input.plan).alias(stage)?;
+        let (builder, samples) = if input.histograms {
+            (builder, histogram_fn::value(func, args))
+        } else {
+            (builder.filter(lit(false))?, col(SAMPLES))
+        };
+        let plan = builder
+            .project(vec![
+                labels_expr.alias(LABELS),
+                samples.alias(SAMPLES),
+                col(BLOCK_START),
+                col(BLOCK_END),
+            ])?
+            .build()?;
+        Ok(Planned {
+            histograms: false,
+            plan,
+            label_names,
+            marked,
+        })
+    }
+
+    /// `histogram_quantile` and `histogram_fraction`: the series whose labels
+    /// differ only in `le` are one classic histogram, so the answer groups by
+    /// the other labels, upstream's `resetHistograms`. A native histogram is
+    /// answered for on its own and meets them there, since at a step where
+    /// both exist neither is an answer.
+    async fn buckets(
+        &mut self,
+        vector: &Expr,
+        func: histogram_fn::Func,
+        args: [Option<f64>; 2],
+        above: Above<'_>,
+    ) -> Result<Planned, EngineError> {
+        // Neither the `by` above, which does not name `le`, nor what it reads
+        // of the metadata, which is part of the histogram's identity here.
+        let input = self
+            .any_expr(
+                vector,
+                Above {
+                    func: Some(func.as_str()),
+                    ..Above::default()
+                },
+            )
+            .await?;
+        let le = labels::field(&input.label_names, histogram_fn::BUCKET_LABEL);
+        let keys: Vec<String> = input
+            .label_names
+            .iter()
+            .filter(|n| *n != histogram_fn::BUCKET_LABEL && *n != DROP_NAME)
+            .cloned()
+            .collect();
+        let (_, label_names, marked) = drop_name::mark(&keys, self.reads(above.reads));
+        let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
+        group.extend(labels::group_exprs(&keys));
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .aggregate(
+                group,
+                vec![histogram_fn::buckets(le, func, args, input.histograms).alias(SAMPLES)],
+            )?
+            .project(canonical(labels::regroup(&label_names).alias(LABELS)))?
             .build()?;
         Ok(Planned {
             histograms: false,

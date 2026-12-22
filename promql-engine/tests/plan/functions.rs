@@ -10,6 +10,14 @@ const RANGE: Bounds = Bounds {
     step_ms: 30_000,
 };
 
+/// Over the one sample of a case: a selection has a `histograms` column only
+/// for histograms inside its range.
+const AT_THE_SAMPLE: Bounds = Bounds {
+    start_ms: 0,
+    end_ms: 600_000,
+    step_ms: 30_000,
+};
+
 /// The range function is an aggregate grouped by the whole labels struct,
 /// like the selector. rate drops __name__, so the labels are rebuilt field
 /// by field above it: dropped below, two series differing only in their
@@ -283,4 +291,54 @@ fn label_join_over_a_selector() {
     let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
     let query = r#"label_join(temperature, "id", "/", "city", "nowhere")"#;
     assert_snapshot!("label_join_over_a_selector", case.plan(query), query);
+}
+
+/// The buckets of a classic histogram are series that differ in `le` alone,
+/// so the aggregate groups by the other labels.
+#[test]
+fn histogram_quantile_over_classic_buckets() {
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"latency_bucket{instance="a", le="1"} 0"#,
+            r#"latency_bucket{instance="a", le="+Inf"} 0"#,
+        ],
+    );
+    let query = "histogram_quantile(0.9, latency_bucket)";
+    assert_snapshot!(
+        "histogram_quantile_over_classic_buckets",
+        case.plan(query),
+        query
+    );
+}
+
+/// A selection that holds native histograms sends what the function answers
+/// for them to the same groups.
+#[test]
+fn histogram_quantile_over_native_histograms() {
+    let case = Case::new(
+        AT_THE_SAMPLE,
+        &[r#"latency{instance="a"} {{schema:0 sum:1 count:1 buckets:[1]}}"#],
+    );
+    let query = "histogram_quantile(0.9, latency)";
+    assert_snapshot!(
+        "histogram_quantile_over_native_histograms",
+        case.plan(query),
+        query
+    );
+}
+
+/// One float per histogram, with no aggregate.
+#[test]
+fn histogram_count_over_native_histograms() {
+    let case = Case::new(
+        AT_THE_SAMPLE,
+        &[r#"latency{instance="a"} {{schema:0 sum:1 count:1 buckets:[1]}}"#],
+    );
+    let query = "histogram_count(latency)";
+    assert_snapshot!(
+        "histogram_count_over_native_histograms",
+        case.plan(query),
+        query
+    );
 }
