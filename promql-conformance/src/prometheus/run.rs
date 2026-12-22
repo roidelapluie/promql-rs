@@ -30,8 +30,9 @@
 //! passed to the comparer.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use promql_model::histogram::{custom_bucket_bounds_match, FloatHistogram, Span};
+use promql_model::histogram::{custom_bucket_bounds_match, CounterResetHint, FloatHistogram, Span};
 use promql_parser::ast::SequenceValue;
 use promql_parser::SeriesDescription;
 
@@ -172,6 +173,7 @@ impl Block {
                 Err(_) => unloaded.push(None),
             }
         }
+        series.iter_mut().for_each(store_hints);
         let histograms = series
             .iter()
             .filter(|sd| holds_histogram(sd))
@@ -183,6 +185,45 @@ impl Block {
             unloaded,
             histograms,
         }
+    }
+}
+
+/// The counter reset hints upstream's TSDB, which `loadCmd` writes to, reads a
+/// series back with: `not_reset` for a counter histogram that is not the first
+/// of its chunk, `unknown` for one that is, whatever the script gave it. See
+/// `counterResetHint` and `appendable` in `tsdb/chunkenc`; no series of the
+/// corpus is long enough for a chunk to be cut because it is full.
+fn store_hints(sd: &mut SeriesDescription) {
+    let mut chunk: Option<Arc<FloatHistogram>> = None;
+    for sample in sd.values.iter_mut().filter(|v| !v.omitted) {
+        let Some(h) = &sample.histogram else {
+            chunk = None;
+            continue;
+        };
+        if h.counter_reset_hint == CounterResetHint::GaugeType {
+            chunk = None;
+            continue;
+        }
+        let same_chunk = chunk.is_some_and(|last| {
+            let mut next = FloatHistogram::clone(h);
+            if next.counter_reset_hint == CounterResetHint::NotCounterReset {
+                next.counter_reset_hint = CounterResetHint::UnknownCounterReset;
+            }
+            !is_stale_nan(last.sum)
+                && next.schema == last.schema
+                && next.zero_threshold == last.zero_threshold
+                && custom_bucket_bounds_match(&next.custom_values, &last.custom_values)
+                && !next.detect_reset(&last)
+        });
+        chunk = Some(Arc::clone(h));
+        sample.histogram = Some(Arc::new(FloatHistogram {
+            counter_reset_hint: if same_chunk {
+                CounterResetHint::NotCounterReset
+            } else {
+                CounterResetHint::UnknownCounterReset
+            },
+            ..FloatHistogram::clone(h)
+        }));
     }
 }
 
@@ -1237,6 +1278,40 @@ mod tests {
              eval instant at 0m histogram_quantile(0.5, foo_bucket)\n  {job=\"x\"} 1\n\n\
              eval instant at 0m foo{le=\"1\"}\n";
         assert_eq!(categories(script), [NativeHistograms, Core, Core]);
+    }
+
+    /// By the rules of `appendable` and `counterResetHint`, read from source.
+    #[test]
+    fn a_stored_histogram_has_the_hint_of_its_place_in_the_chunk() {
+        use CounterResetHint::*;
+        let hints = |line: &str| -> Vec<Option<CounterResetHint>> {
+            let mut sd = promql_parser::parse_series_desc(line).unwrap();
+            store_hints(&mut sd);
+            let of = |v: &SequenceValue| v.histogram.as_ref().map(|h| h.counter_reset_hint);
+            sd.values.iter().map(of).collect()
+        };
+        let (first, next, gauge) = (
+            Some(UnknownCounterReset),
+            Some(NotCounterReset),
+            Some(GaugeType),
+        );
+        // Growing, over a gap; a reset; another schema; a float in between.
+        assert_eq!(
+            hints(
+                "h {{count:1 buckets:[1]}} {{count:2 buckets:[2]}} _ {{count:3 buckets:[3]}} \
+                 {{count:1 buckets:[1]}} {{schema:1 count:2 buckets:[2]}} 1 \
+                 {{schema:1 count:2 buckets:[2]}}"
+            ),
+            [first, next, None, next, first, first, None, first]
+        );
+        assert_eq!(
+            hints(
+                "h {{count:1 counter_reset_hint:gauge buckets:[1]}} {{count:2 buckets:[2]}} \
+                 {{count:3 counter_reset_hint:reset buckets:[3]}} \
+                 {{count:3 counter_reset_hint:not_reset buckets:[3]}}"
+            ),
+            [gauge, first, first, next]
+        );
     }
 
     /// A query that does not parse has no selectors; the series it names
