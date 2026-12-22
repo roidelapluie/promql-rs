@@ -37,7 +37,8 @@ use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
 use crate::{
-    absent, aggregate, binary, elementwise, histogram_fn, labels, matrix, sort, to_scalar,
+    absent, aggregate, aggregate_histogram, binary, elementwise, histogram_fn, labels, matrix,
+    sort, to_scalar,
 };
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
@@ -216,6 +217,7 @@ impl Engine {
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(labels::udf());
         ctx.register_udaf(aggregate::udaf());
+        ctx.register_udaf(aggregate_histogram::udaf());
         ctx.register_udaf(absent::udaf());
         ctx.register_udaf(to_scalar::udaf());
         ctx.register_udf(elementwise::udf());

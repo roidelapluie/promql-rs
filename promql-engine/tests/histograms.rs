@@ -230,7 +230,7 @@ fn a_selection_of_floats_carries_no_histograms_column() {
             assert!(batch.column_by_name("histograms").is_none(), "{query}");
         }
     }
-    let refused = engine.range_query(&source(), "sum(x)", &range);
+    let refused = engine.range_query(&source(), "x + x", &range);
     assert!(matches!(refused, Err(EngineError::Unsupported(_))));
 }
 
@@ -500,10 +500,10 @@ fn a_histogram_passes_through() {
     }
 }
 
-/// Upstream compacts after `*` and `/`, not after a sign, and the next
-/// operator can tell.
+/// Upstream compacts after `*`, `/` and the aggregations, not after a sign, and
+/// the next operator can tell.
 #[test]
-fn scaling_drops_empty_buckets_and_a_sign_keeps_them() {
+fn arithmetic_drops_empty_buckets_and_a_sign_keeps_them() {
     let line = "h {{schema:0 sum:1 count:2 buckets:[1 0 1]}}";
     let source = MemorySeriesSource::from_descriptions(
         &[promql_parser::parse_series_desc(line).unwrap()],
@@ -512,6 +512,8 @@ fn scaling_drops_empty_buckets_and_a_sign_keeps_them() {
     for (query, buckets) in [
         ("h * 1", vec![1.0, 1.0]),
         ("h / 1", vec![1.0, 1.0]),
+        ("sum(h)", vec![1.0, 1.0]),
+        ("avg(h)", vec![1.0, 1.0]),
         ("-h", vec![-1.0, -0.0, -1.0]),
         ("(h * 0) * Inf", vec![]),
         (
@@ -532,6 +534,82 @@ fn scaling_drops_empty_buckets_and_a_sign_keeps_them() {
             h.positive_buckets
         );
     }
+}
+
+/// Of the samples a group has at a step: the sum, or nothing if they are of
+/// both kinds or have both exponential and custom buckets.
+fn total(points: &[Point], averages: bool) -> Option<Point> {
+    let n = if averages { points.len() as f64 } else { 1.0 };
+    let (mut floats, mut histograms) = (Vec::new(), Vec::new());
+    for p in points {
+        match p {
+            Point::Float(bits) => floats.push(f64::from_bits(*bits)),
+            Point::Histogram(h) => histograms.push(h),
+        }
+    }
+    match (&floats[..], &histograms[..]) {
+        (floats, []) => Some(Point::Float((floats.iter().sum::<f64>() / n).to_bits())),
+        ([], [first, rest @ ..]) => {
+            let mut sum = FloatHistogram::clone(first);
+            for h in rest {
+                sum.add(h).ok()?;
+            }
+            sum.div(n);
+            sum.compact(0);
+            Some(Point::Histogram(sum))
+        }
+        _ => None,
+    }
+}
+
+/// The samples of the fixture are small integers, so the order of additions
+/// does not show.
+#[test]
+fn histograms_add_up_apart_from_floats() {
+    let (mut floats, mut histograms) = (0, 0);
+    for pods in [
+        "counter|histograms",
+        "floats|mixed",
+        "histograms|mixed",
+        ".*",
+    ] {
+        let wanted = |pod: &str| pods == ".*" || pods.split('|').any(|p| p == pod);
+        for (op, averages) in [("sum", false), ("avg", true)] {
+            let query = format!(r#"{op}(x{{pod=~"{pods}"}})"#);
+            for range in ranges() {
+                let mut steps: std::collections::BTreeMap<i64, Vec<Point>> = Default::default();
+                for (pod, points) in lookback(&range, |_, p| Some(p.clone())) {
+                    for (t, p) in points.into_iter().filter(|_| wanted(&pod)) {
+                        steps.entry(t).or_default().push(p);
+                    }
+                }
+                let want: Vec<(i64, Point)> = steps
+                    .iter()
+                    .filter_map(|(t, points)| Some((*t, total(points, averages)?)))
+                    .collect();
+                for (_, p) in &want {
+                    match p {
+                        Point::Float(_) => floats += 1,
+                        Point::Histogram(_) => histograms += 1,
+                    }
+                }
+                let want: Answer = match want.is_empty() {
+                    true => vec![],
+                    false => vec![(String::new(), want)],
+                };
+                for batch_size in [1, 8192] {
+                    for (layout, source) in layouts() {
+                        assert_eq!(
+                            answers(&engine(batch_size), &source, &query, &range),
+                            want,
+                            "{query}, {layout}, batches of {batch_size}, {range:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(floats > 50 && histograms > 50, "{floats} {histograms}");
 }
 
 /// The samples in `(t - range, t]` that are not stale, at every step.

@@ -39,6 +39,7 @@ use std::time::Duration;
 use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable, TableProvider};
+use datafusion::functions::core::expr_fn::get_field;
 use datafusion::functions::string::expr_fn::concat_ws;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
@@ -49,6 +50,7 @@ use promql_parser::token::ItemType;
 
 use crate::absent;
 use crate::aggregate::{self, Op};
+use crate::aggregate_histogram;
 use crate::binary;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
@@ -1954,7 +1956,7 @@ impl Planner<'_> {
         let input = match op {
             Op::Count | Op::Group => self.presence(&agg.expr, above).await?,
             Op::Min | Op::Max | Op::Stddev | Op::Stdvar => self.floats(&agg.expr, above).await?,
-            Op::Sum | Op::Avg => self.expr(&agg.expr, above).await?,
+            Op::Sum | Op::Avg => self.any_expr(&agg.expr, above).await?,
         };
 
         let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
@@ -1962,14 +1964,18 @@ impl Planner<'_> {
         // and leaves when the block does.
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
         group.extend(labels::group_exprs(&keys));
-        let mut aggregates = vec![aggregate::call(
-            col(SAMPLES),
-            op,
-            self.query.start_ms,
-            self.query.end_ms,
-            self.query.step_ms,
-        )
-        .alias(SAMPLES)];
+        let call = match input.histograms {
+            true => aggregate_histogram::call(op).alias(BOTH),
+            false => aggregate::call(
+                col(SAMPLES),
+                op,
+                self.query.start_ms,
+                self.query.end_ms,
+                self.query.step_ms,
+            )
+            .alias(SAMPLES),
+        };
+        let mut aggregates = vec![call];
         // A group keeps a metadata label only if `by` names it; then the
         // group is marked if any member was.
         let keeps_metadata = drop_name::has_metadata(&keys);
@@ -1979,18 +1985,28 @@ impl Planner<'_> {
             aggregates.push(drop_name::any_marked().alias(labels::group_alias(DROP_NAME)));
             label_names = drop_name::with_mark(&label_names);
         }
+        let mut columns = canonical(labels::regroup(&label_names).alias(LABELS));
+        if input.histograms {
+            columns[1] = get_field(col(BOTH), SAMPLES).alias(SAMPLES);
+            columns.push(get_field(col(BOTH), HISTOGRAMS).alias(HISTOGRAMS));
+        }
         let plan = LogicalPlanBuilder::from(input.plan)
             .aggregate(group, aggregates)?
-            .project(canonical(labels::regroup(&label_names).alias(LABELS)))?
+            .project(columns)?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms: input.histograms,
             plan,
             label_names,
             marked,
         })
     }
 }
+
+/// The struct [`aggregate_histogram`] answers with. A name of its own: the
+/// optimizer moves field accesses through projections by name, and would take
+/// it for the list of the same name.
+const BOTH: &str = "samples_and_histograms";
 
 /// The canonical columns with the one block [`Planner::scalar_series`]
 /// uses too. Two operands' edges need not agree, since a selector's offset
@@ -2311,11 +2327,10 @@ mod tests {
             "rate(x[5m] smoothed)",
             "changes(x[5m] anchored)",
             "x smoothed",
-            "sum(x)",
-            "avg by (pod) (-x)",
+            "sum(x smoothed)",
             "x + (x)",
             "x and x",
-            "sum(rate(x[5m]))",
+            "x + sum(rate(x[5m]))",
         ] {
             let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
                 .parse_expr(query)

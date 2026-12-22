@@ -30,6 +30,7 @@
 
 pub mod absent;
 pub mod aggregate; // benches/kernels.rs
+mod aggregate_histogram;
 pub mod binary; // benches/kernels.rs
 mod buffer;
 pub(crate) mod drop_name;

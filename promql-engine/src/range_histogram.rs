@@ -13,6 +13,7 @@
 
 use promql_model::histogram::{CounterResetHint, FloatHistogram, HistogramError};
 
+use crate::aggregate_histogram::Total;
 use crate::histogram::Payload;
 use crate::range::{extrapolation_factor, Fold, Func, Window};
 
@@ -216,60 +217,17 @@ fn instant_value(
 }
 
 fn sum(h: &[&FloatHistogram]) -> Result<Option<FloatHistogram>, HistogramError> {
-    let mut sum = h[0].copy();
-    let mut compensation = None;
+    let mut total = Total::new(h[0].copy());
     for h in &h[1..] {
-        compensation = Some(sum.kahan_add(h, compensation)?.0);
+        total.add(h)?;
     }
-    if let Some(c) = &compensation {
-        sum.add(c)?;
-    }
-    Ok(Some(sum))
+    total.sum().map(Some)
 }
 
-/// The sum over the count, until the sum overflows; from there on the mean is
-/// updated a sample at a time. See [`crate::math::mean_of`].
 fn mean(h: &[&FloatHistogram]) -> Result<Option<FloatHistogram>, HistogramError> {
-    let mut sum = h[0].copy();
-    let mut mean: Option<FloatHistogram> = None;
-    let mut compensation: Option<FloatHistogram> = None;
-    for (i, h) in h.iter().enumerate().skip(1) {
-        let count = (i + 1) as f64;
-        if mean.is_none() {
-            let mut next = sum.copy();
-            let (c, _) = next.kahan_add(h, compensation.as_ref().map(FloatHistogram::copy))?;
-            if !next.has_overflow() {
-                (sum, compensation) = (next, Some(c));
-                continue;
-            }
-            sum.div(count - 1.0);
-            if let Some(c) = &mut compensation {
-                c.div(count - 1.0);
-            }
-        }
-        let mean = mean.get_or_insert_with(|| std::mem::take(&mut sum));
-        let q = (count - 1.0) / count;
-        if let Some(c) = &mut compensation {
-            c.mul(q);
-        }
-        let mut part = h.copy();
-        part.div(count);
-        mean.mul(q);
-        compensation = Some(mean.kahan_add(&part, compensation.take())?.0);
+    let mut total = Total::new(h[0].copy());
+    for h in &h[1..] {
+        total.add_to_mean(h)?;
     }
-    let mut mean = match mean {
-        Some(mean) => mean,
-        None => {
-            let count = h.len() as f64;
-            sum.div(count);
-            if let Some(c) = &mut compensation {
-                c.div(count);
-            }
-            sum
-        }
-    };
-    if let Some(c) = &compensation {
-        mean.add(c)?;
-    }
-    Ok(Some(mean))
+    total.mean().map(Some)
 }
