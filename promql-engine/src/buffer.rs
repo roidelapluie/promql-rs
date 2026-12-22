@@ -347,9 +347,9 @@ impl BufferedSeriesIterator {
     }
 
     /// The value of the only buffered sample a later step can still pick,
-    /// for a kernel that picks the last of its window, once a push has returned true. Every ready step has then been
-    /// answered, so the next one looks past all of the buffer and picks its
-    /// last sample, or a later one.
+    /// for a kernel that picks the last of its window, once a push has
+    /// returned true. Every ready step has then been answered, so the next one
+    /// looks past all of the buffer and picks its last sample, or a later one.
     pub(crate) fn latest(&self, context: &EvalContext) -> Option<f64> {
         debug_assert!(!matches!(
             context.kernel().histogram_use(),

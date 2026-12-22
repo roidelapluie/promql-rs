@@ -136,7 +136,10 @@ its sample type. A stale marker is a
 histogram whose `sum` is StaleNaN. A selection of floats alone must not declare
 the column. Selectors and the operators that
 [handle histograms](engine.md#non-goals) read it. Planning any other operator
-over such a selection fails rather than answering from the floats alone.
+over such a selection fails rather than answering from the floats alone. A
+source may decide on the column from metadata, before it reads a sample, and
+then declare one that turns out empty: the answers are the same, on the slower
+histogram path.
 
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the
@@ -246,8 +249,8 @@ concatenating every chunk to use that helper.
 
 ## Non-goals
 
-Native histograms beyond selectors and the `histogram_*` functions, exemplars,
-metadata and dictionary labels remain deferred.
+What [`engine.md`](engine.md#non-goals) lists as unsupported over native
+histograms, exemplars, metadata and dictionary labels remain deferred.
 A series crossing DataFusion partitions would require a distributed merge and
 is outside the contract. Downsampling/pre-aggregation hints do not specify a
 safe transformation. See [`engine.md`](engine.md) for evaluation, numerical

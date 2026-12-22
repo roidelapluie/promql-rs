@@ -9,6 +9,13 @@
 //!
 //! A group keeps its running states by timestamp. Partial states are lists of
 //! [`State`]s, with their histograms in two columns of the canonical type.
+//!
+//! The order in which series and partial states are added is the source's and
+//! the plan's, as for floats, where upstream adds in its storage's order.
+//! Histograms feel it more than rounding: adding one with a wider zero bucket
+//! moves buckets into it, and which ones depends on what was added before.
+//! Single buckets and quantiles can then differ, the count does not.
+//!
 //! Upstream explains a missing answer with an annotation, which this engine
 //! does not have yet.
 
