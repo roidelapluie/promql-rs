@@ -1433,8 +1433,15 @@ fn parse_hex_float(s: &str) -> Option<f64> {
     if exponent.is_empty() || !exponent.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    // Far past any `f64` either way, and far from overflowing the sums below.
-    let exponent = exponent.parse::<i64>().map_or(1 << 40, |e| e.min(1 << 40));
+    // Go stops reading digits here, which thousands of mantissa digits can
+    // make up for.
+    let exponent = exponent.bytes().fold(0i64, |e, c| {
+        if e < 10_000 {
+            e * 10 + i64::from(c - b'0')
+        } else {
+            e
+        }
+    });
     let mut e = if negative { -exponent } else { exponent };
 
     let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -1646,6 +1653,9 @@ mod tests {
         ] {
             assert_eq!(go_parse_float(s).map(f64::to_bits), want, "{s}");
         }
+        // Go reads the exponent as -10000, and 2756 digits are 11024 bits.
+        let capped = format!("0x1{}p-100000", "0".repeat(2756));
+        assert_eq!(go_parse_float(&capped), None);
     }
 
     /// Go's `strconv.Unquote`: `\x` and octal are bytes, `\u` and `\U`
