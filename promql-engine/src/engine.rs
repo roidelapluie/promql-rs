@@ -220,6 +220,8 @@ impl Engine {
         ctx.register_udaf(to_scalar::udaf());
         ctx.register_udf(elementwise::udf());
         ctx.register_udf(histogram_fn::value_udf());
+        ctx.register_udf(histogram_fn::scale_udf());
+        ctx.register_udf(histogram_fn::presence_udf());
         ctx.register_udaf(histogram_fn::buckets_udaf());
         ctx.register_udf(matrix::udf());
         ctx.register_udaf(binary::udaf());

@@ -19,8 +19,8 @@
 //! labels do: [`Natural`] and [`Set`] turn a label value and a whole
 //! label set into byte strings whose bytewise order *is* the Go
 //! comparator's. Mirrors Prometheus at 83962c35
-//! (`promql/functions.go`); floats only, so the `filterFloats` that drops
-//! native histograms before sorting has nothing to do here.
+//! (`promql/functions.go`); the planner has left
+//! native histograms out of what the first two sort, as `filterFloats` does.
 
 use std::sync::Arc;
 

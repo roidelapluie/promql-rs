@@ -351,7 +351,10 @@ not a numerical expectation change.
 
 ## Non-goals
 
-Native histograms are read by selectors and the `histogram_*` functions; every
-other operator refuses them, as its kernel branches on f64. Series crossing
-partitions would require a distributed merge. This work adds neither
-aggregation fusion, cardinality tables nor runtime source validators.
+Native histograms are read by selectors, the `histogram_*` functions, and the
+operators that scale them, pass them on, test for their presence or drop them as
+Prometheus does. Every other operator refuses them, as its kernel branches on
+f64: range functions, operators between two vectors, `sum`, `avg`, `topk`,
+`bottomk`, `quantile` and `count_values`. Series crossing partitions would
+require a distributed merge. This work adds neither aggregation fusion,
+cardinality tables nor runtime source validators.

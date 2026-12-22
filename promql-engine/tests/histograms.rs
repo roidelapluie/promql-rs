@@ -113,8 +113,8 @@ fn stored(sd: &SeriesDescription) -> Option<(String, Vec<(i64, Point)>)> {
 }
 
 /// The latest sample in `(t - lookback, t]` at every step, unless it is a
-/// stale marker, for the `x` series.
-fn lookback(range: &RangeQuery, pick: impl Fn(i64, &Point) -> Point) -> Answer {
+/// stale marker or `pick` leaves it out, for the `x` series.
+fn lookback(range: &RangeQuery, pick: impl Fn(i64, &Point) -> Option<Point>) -> Answer {
     let mut stored: Answer = descriptions().iter().filter_map(stored).collect();
     stored.sort_by(|a, b| a.0.cmp(&b.0));
     stored
@@ -124,7 +124,10 @@ fn lookback(range: &RangeQuery, pick: impl Fn(i64, &Point) -> Point) -> Answer {
             let picked = steps
                 .filter_map(|t| {
                     let (at, p) = samples.iter().rfind(|(at, _)| *at <= t)?;
-                    (*at > t - range.lookback_ms && !is_stale(p)).then(|| (t, pick(*at, p)))
+                    if *at <= t - range.lookback_ms || is_stale(p) {
+                        return None;
+                    }
+                    Some((t, pick(*at, p)?))
                 })
                 .collect();
             (pod, picked)
@@ -149,7 +152,7 @@ fn ranges() -> Vec<RangeQuery> {
     .collect()
 }
 
-fn assert_answers(query: &str, pick: impl Fn(i64, &Point) -> Point + Copy) {
+fn assert_answers(query: &str, pick: impl Fn(i64, &Point) -> Option<Point> + Copy) {
     for batch_size in [1, 8192] {
         let engine = engine(batch_size);
         for (layout, source) in layouts() {
@@ -168,21 +171,21 @@ fn assert_answers(query: &str, pick: impl Fn(i64, &Point) -> Point + Copy) {
 
 #[test]
 fn a_selector_picks_the_latest_sample_of_either_kind() {
-    assert_answers("x", |_, p| p.clone());
-    assert_answers("(x)", |_, p| p.clone());
+    assert_answers("x", |_, p| Some(p.clone()));
+    assert_answers("(x)", |_, p| Some(p.clone()));
 }
 
 #[test]
 fn the_timestamp_of_a_histogram_is_a_float() {
     assert_answers("timestamp(x)", |at, _| {
-        Point::Float((at as f64 / 1000.0).to_bits())
+        Some(Point::Float((at as f64 / 1000.0).to_bits()))
     });
 }
 
 /// The fixture must exercise what the reference is there for.
 #[test]
 fn the_reference_answers_with_both_kinds() {
-    let answer = lookback(&ranges()[0], |_, p| p.clone());
+    let answer = lookback(&ranges()[0], |_, p| Some(p.clone()));
     let kinds = |pod: &str| {
         let (_, points) = answer.iter().find(|(p, _)| p == pod).unwrap();
         let histogram = |(_, p): &&(i64, Point)| matches!(p, Point::Histogram(_));
@@ -405,23 +408,10 @@ fn functions_of_a_histogram_skip_floats() {
         ("histogram_sum(x)", |h| h.sum),
         ("histogram_avg(x)", |h| h.sum / h.count),
     ] {
-        for (layout, source) in layouts() {
-            for range in ranges() {
-                let mut want = lookback(&range, |_, p| p.clone());
-                for (_, points) in &mut want {
-                    points.retain(|(_, p)| matches!(p, Point::Histogram(_)));
-                    for (_, p) in points {
-                        if let Point::Histogram(h) = p {
-                            *p = Point::Float(of(h).to_bits());
-                        }
-                    }
-                }
-                want.retain(|(_, points)| !points.is_empty());
-                let batches = engine(8192).range_query(&source, query, &range).unwrap();
-                let got = series::coalesce(series::decode(&batches).unwrap()).unwrap();
-                assert_eq!(answer(&got), want, "{query}, {layout}, {range:?}");
-            }
-        }
+        assert_answers(query, |_, p| match p {
+            Point::Histogram(h) => Some(Point::Float(of(h).to_bits())),
+            Point::Float(_) => None,
+        });
     }
     let range = RangeQuery::new(0, 600_000, 30_000);
     let floats = engine(8192).range_query(&source(), "histogram_count(y)", &range);
@@ -438,4 +428,72 @@ fn a_native_histogram_with_a_bucket_label_is_refused() {
     );
     let refused = engine(8192).instant_query(&source, "histogram_quantile(0.5, h)", 0);
     assert!(refused.unwrap_err().to_string().contains("`le` label"));
+}
+
+fn float(p: &Point, of: impl Fn(f64) -> f64) -> Option<Point> {
+    match p {
+        Point::Float(bits) => Some(Point::Float(of(f64::from_bits(*bits)).to_bits())),
+        Point::Histogram(_) => None,
+    }
+}
+
+/// Upstream leaves histograms out of what these compute.
+#[test]
+fn operators_of_floats_skip_histograms() {
+    assert_answers("abs(x)", |_, p| float(p, f64::abs));
+    assert_answers("clamp_max(x, 3)", |_, p| {
+        float(p, |v| if v > 3.0 { 3.0 } else { v })
+    });
+    assert_answers("x + 1", |_, p| float(p, |v| v + 1.0));
+    assert_answers("1 / x", |_, p| float(p, |v| 1.0 / v));
+    assert_answers("max by (pod) (x)", |_, p| float(p, |v| v));
+    assert_answers("x > 3", |_, p| {
+        float(p, |v| v).filter(|p| matches!(p, Point::Float(v) if f64::from_bits(*v) > 3.0))
+    });
+}
+
+/// These ask only whether there is a sample.
+#[test]
+fn a_histogram_is_present() {
+    let one = Some(Point::Float(1f64.to_bits()));
+    for query in ["count by (pod) (x)", "group by (pod) (x)"] {
+        assert_answers(query, |_, _| one.clone());
+    }
+    let range = RangeQuery::new(0, 60_000, 30_000);
+    let query = r#"absent(x{pod="histograms"})"#;
+    let absent = engine(8192).range_query(&source(), query, &range).unwrap();
+    assert!(series::decode(&absent).unwrap().is_empty());
+}
+
+#[test]
+fn a_histogram_scales_with_its_operator() {
+    fn scaled(p: &Point, by: f64) -> Option<Point> {
+        Some(match p {
+            Point::Float(bits) => Point::Float((f64::from_bits(*bits) * by).to_bits()),
+            Point::Histogram(h) => Point::Histogram({
+                let mut h = h.clone();
+                h.mul(by);
+                h
+            }),
+        })
+    }
+    for query in ["x * 2", "2 * x", "x / 0.5"] {
+        assert_answers(query, |_, p| scaled(p, 2.0));
+    }
+    assert_answers("-x * 1", |_, p| match p {
+        Point::Float(bits) => Some(Point::Float((-f64::from_bits(*bits)).to_bits())),
+        p => scaled(p, -1.0),
+    });
+}
+
+/// These change labels, or nothing.
+#[test]
+fn a_histogram_passes_through() {
+    for query in [
+        "+x",
+        r#"label_replace(x, "zone", "a", "", "")"#,
+        r#"label_join(x, "zone", "-", "pod")"#,
+    ] {
+        assert_answers(query, |_, p| Some(p.clone()));
+    }
 }

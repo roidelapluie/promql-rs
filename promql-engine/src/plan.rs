@@ -613,6 +613,52 @@ impl Planner<'_> {
         })
     }
 
+    /// Plan an operand whose histogram samples upstream skips: the operator
+    /// answers for the floats as if they were not there.
+    fn floats<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
+        Box::pin(async move {
+            let input = self.any_expr(expr, above).await?;
+            self.with_samples(input, col(SAMPLES))
+        })
+    }
+
+    /// Plan the operand of an operator that asks only whether there is a
+    /// sample, of either kind.
+    fn presence<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
+        Box::pin(async move {
+            let input = self.any_expr(expr, above).await?;
+            self.with_samples(input, histogram_fn::presence())
+        })
+    }
+
+    /// `input` with `samples` in place of its two sample lists, if it has two.
+    fn with_samples(
+        &mut self,
+        input: Planned,
+        samples: datafusion::logical_expr::Expr,
+    ) -> Result<Planned, EngineError> {
+        if !input.histograms {
+            return Ok(input);
+        }
+        let stage = self.stage("samples");
+        // Rebuilt for the reason `vector_scalar` rebuilds them.
+        let (labels_expr, _) = labels::keep(&input.label_names, |_| true);
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .alias(stage)?
+            .project(vec![
+                labels_expr.alias(LABELS),
+                samples.alias(SAMPLES),
+                col(BLOCK_START),
+                col(BLOCK_END),
+            ])?
+            .build()?;
+        Ok(Planned {
+            histograms: false,
+            plan,
+            ..input
+        })
+    }
+
     /// Plan one node, which may answer with histograms. `above` is what the
     /// store will be told sits over the selector this subtree bottoms out in.
     fn any_expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
@@ -823,7 +869,7 @@ impl Planner<'_> {
                 grouping: None,
                 reads: Some(Reads::default()),
             };
-            let input = self.expr(&call.args[0], above).await?;
+            let input = self.presence(&call.args[0], above).await?;
             return self.absent(&call.args[0], input);
         }
         if name == "absent_over_time" {
@@ -888,7 +934,7 @@ impl Planner<'_> {
     /// operator, since those fold their scalars while planning.
     async fn scalar_of(&mut self, arg: &Expr) -> Result<Planned, EngineError> {
         let input = self
-            .expr(
+            .floats(
                 arg,
                 Above {
                     func: Some("scalar"),
@@ -974,14 +1020,14 @@ impl Planner<'_> {
             // innermost call it sits under, which for `abs(x)` is this
             // one.
             Some(vector) => {
-                self.expr(
-                    vector,
-                    Above {
-                        func: Some(func.as_str()),
-                        ..above
-                    },
-                )
-                .await?
+                let above = Above {
+                    func: Some(func.as_str()),
+                    ..above
+                };
+                match func {
+                    elementwise::Func::Timestamp => self.presence(vector, above).await?,
+                    _ => self.floats(vector, above).await?,
+                }
             }
             // `dateWrapper` with no vector reads the evaluation time as
             // one unlabelled sample, which is what `vector(time())` is;
@@ -1178,7 +1224,7 @@ impl Planner<'_> {
         // No `by` reaches the store: the call can create the label a `by`
         // names, and the store would group by a label the series lack.
         let input = self
-            .expr(
+            .any_expr(
                 &call.args[0],
                 Above {
                     func: Some(name),
@@ -1244,15 +1290,13 @@ impl Planner<'_> {
         let stage = self.stage(name);
         let plan = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
-            .project(vec![
-                labels_expr.alias(LABELS),
-                col(SAMPLES),
-                col(BLOCK_START),
-                col(BLOCK_END),
-            ])?
+            .project(with_histograms(
+                canonical(labels_expr.alias(LABELS)),
+                input.histograms,
+            ))?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms: input.histograms,
             plan,
             label_names,
             marked,
@@ -1281,9 +1325,9 @@ impl Planner<'_> {
             });
         }
         match u.op {
-            ItemType::Add => self.expr(&u.expr, above).await,
+            ItemType::Add => self.any_expr(&u.expr, above).await,
             ItemType::Sub => {
-                let input = self.expr(&u.expr, above).await?;
+                let input = self.any_expr(&u.expr, above).await?;
                 self.negate(input, above.reads)
             }
             op => Err(EngineError::Unsupported(format!("the unary {op} operator"))),
@@ -1300,15 +1344,18 @@ impl Planner<'_> {
         let stage = self.stage(func.as_str());
         let plan = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
-            .project(vec![
-                labels_expr.alias(LABELS),
-                elementwise::call(col(SAMPLES), func, None, None).alias(SAMPLES),
-                col(BLOCK_START),
-                col(BLOCK_END),
-            ])?
+            .project(scaled(
+                vec![
+                    labels_expr.alias(LABELS),
+                    elementwise::call(col(SAMPLES), func, None, None).alias(SAMPLES),
+                    col(BLOCK_START),
+                    col(BLOCK_END),
+                ],
+                input.histograms.then_some((binary::Op::Mul, -1.0)),
+            ))?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms: input.histograms,
             plan,
             label_names,
             marked,
@@ -1369,7 +1416,13 @@ impl Planner<'_> {
             reads,
             ..Above::default()
         };
-        let input = self.expr(vector, above).await?;
+        // The other operators have no meaning between a histogram and a float,
+        // and upstream leaves the histogram out.
+        let scales = op == binary::Op::Mul || op == binary::Op::Div && !swap;
+        let input = match scales {
+            true => self.any_expr(vector, above).await?,
+            false => self.floats(vector, above).await?,
+        };
         // Rebuilt even when every label survives. Passing `col(LABELS)`
         // through keeps the input's own qualifier on the output field,
         // so the stage answers with `binary_0.labels` where every other
@@ -1394,21 +1447,24 @@ impl Planner<'_> {
         let stage = self.stage(BINARY_STAGE);
         let plan = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
-            .project(vec![
-                labels_expr.alias(LABELS),
-                elementwise::call(
-                    col(SAMPLES),
-                    elementwise::Func::Binary { op, return_bool },
-                    a,
-                    b,
-                )
-                .alias(SAMPLES),
-                col(BLOCK_START),
-                col(BLOCK_END),
-            ])?
+            .project(scaled(
+                vec![
+                    labels_expr.alias(LABELS),
+                    elementwise::call(
+                        col(SAMPLES),
+                        elementwise::Func::Binary { op, return_bool },
+                        a,
+                        b,
+                    )
+                    .alias(SAMPLES),
+                    col(BLOCK_START),
+                    col(BLOCK_END),
+                ],
+                input.histograms.then_some((op, value)),
+            ))?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms: input.histograms,
             plan,
             label_names,
             marked,
@@ -1615,15 +1671,17 @@ impl Planner<'_> {
             }
         }
 
-        let input = self
-            .expr(
-                vector,
-                Above {
-                    func: Some(name),
-                    ..Above::default()
-                },
-            )
-            .await?;
+        let above = Above {
+            func: Some(name),
+            ..Above::default()
+        };
+        // Histograms have no order among values, only their labels do.
+        let input = match func {
+            sort::Func::Sort | sort::Func::SortDesc => self.floats(vector, above).await?,
+            sort::Func::SortByLabel | sort::Func::SortByLabelDesc => {
+                self.any_expr(vector, above).await?
+            }
+        };
         // Only the root sort orders the result (`result_is_sorted`); a nested
         // one would only add a node DataFusion's `push_down_leaf_projections`
         // fails over when a label read above it was added below it.
@@ -1634,7 +1692,7 @@ impl Planner<'_> {
         let keys = sort::exprs(func, &labels, &input.label_names);
         let plan = LogicalPlanBuilder::from(input.plan).sort(keys)?.build()?;
         Ok(Planned {
-            histograms: false,
+            histograms: input.histograms,
             plan,
             label_names: input.label_names,
             marked: input.marked,
@@ -1880,18 +1938,18 @@ impl Planner<'_> {
             labels: agg.grouping.clone(),
             by: true,
         });
-        let input = self
-            .expr(
-                &agg.expr,
-                Above {
-                    func: Some(op.as_str()),
-                    grouping: grouping.as_ref(),
-                    // Every aggregation planned here answers with its group
-                    // labels only.
-                    reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
-                },
-            )
-            .await?;
+        let above = Above {
+            func: Some(op.as_str()),
+            grouping: grouping.as_ref(),
+            // Every aggregation planned here answers with its group
+            // labels only.
+            reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
+        };
+        let input = match op {
+            Op::Count | Op::Group => self.presence(&agg.expr, above).await?,
+            Op::Min | Op::Max | Op::Stddev | Op::Stdvar => self.floats(&agg.expr, above).await?,
+            Op::Sum | Op::Avg => self.expr(&agg.expr, above).await?,
+        };
 
         let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
         // The block leads the key, so each group is one block's partials
@@ -1972,6 +2030,18 @@ fn with_histograms(
 ) -> Vec<datafusion::logical_expr::Expr> {
     if histograms {
         columns.push(col(HISTOGRAMS));
+    }
+    columns
+}
+
+/// `columns` followed by the input's histograms, multiplied or divided by a
+/// scalar, where it has any.
+fn scaled(
+    mut columns: Vec<datafusion::logical_expr::Expr>,
+    by: Option<(binary::Op, f64)>,
+) -> Vec<datafusion::logical_expr::Expr> {
+    if let Some((op, scalar)) = by {
+        columns.push(histogram_fn::scale(op, scalar).alias(HISTOGRAMS));
     }
     columns
 }
@@ -2239,12 +2309,10 @@ mod tests {
             "absent_over_time(x[5m])",
             "x smoothed",
             "sum(x)",
-            "1 + (x)",
-            "-x",
-            "abs(x)",
+            "avg by (pod) (-x)",
+            "x + (x)",
             "x and x",
-            "sort(x)",
-            "scalar(x)",
+            "abs(rate(x[5m]))",
         ] {
             let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
                 .parse_expr(query)

@@ -1,5 +1,5 @@
-//! The functions that read histograms and answer with floats, as two
-//! DataFusion functions.
+//! The functions and operators that take histograms one sample at a time, and
+//! the ones that put classic histograms together, as DataFusion functions.
 //!
 //! `promql_histogram_value(histograms, 'count', a, b)` maps every native
 //! histogram of a series to a float: upstream's `simpleHistogramFunc`, and
@@ -13,6 +13,9 @@
 //! classic and a native histogram have the same labels, upstream evaluates
 //! neither (`EvalNodeHelper.resetHistograms`, `promql/engine.go`), which only
 //! the group can tell.
+//!
+//! `promql_histogram_scale` and `promql_presence` serve the operators: a
+//! histogram times a float, and whether there is a sample of either kind.
 //!
 //! A group is a flat list of points, sorted when it is emitted. The points of
 //! one series ascend, so that is a merge of a few runs, and merging partial
@@ -44,14 +47,17 @@ use datafusion::physical_expr::expressions::Literal;
 use promql_model::histogram::FloatHistogram;
 use promql_parser::go_parse_float;
 
+use crate::binary;
 use crate::error::EngineError;
-use crate::histogram::{histograms_type, HistogramsReader, HISTOGRAMS};
+use crate::histogram::{histograms_type, HistogramsBuilder, HistogramsReader, HISTOGRAMS};
 use crate::math::kahan_inc;
 use crate::quantile::{self, Bucket};
 use crate::series::{self, SAMPLES};
 
 pub const VALUE_NAME: &str = "promql_histogram_value";
 pub const BUCKETS_NAME: &str = "promql_buckets";
+pub const SCALE_NAME: &str = "promql_histogram_scale";
+pub const PRESENCE_NAME: &str = "promql_presence";
 
 /// The label with the upper bound of a classic bucket.
 pub const BUCKET_LABEL: &str = "le";
@@ -287,6 +293,160 @@ fn values(histograms: &ArrayRef, bound: Bound) -> Result<ListArray> {
         Arc::new(entries),
         None,
     ))
+}
+
+/// `promql_histogram_scale(histograms, '*', scalar)`: every histogram times or
+/// divided by a float.
+pub fn scale(op: binary::Op, scalar: f64) -> Expr {
+    scale_udf().call(vec![col(HISTOGRAMS), lit(op.as_str()), lit(scalar)])
+}
+
+pub fn scale_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(Scale::default())
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Scale {
+    signature: Signature,
+}
+
+impl Default for Scale {
+    fn default() -> Self {
+        Self {
+            signature: Signature::exact(
+                vec![histograms_type(), DataType::Utf8, DataType::Float64],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Scale {
+    fn name(&self) -> &str {
+        SCALE_NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(histograms_type())
+    }
+
+    /// One list per row, never NULL.
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(SCALE_NAME, histograms_type(), false)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let divide = match &args.args[1] {
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(op))) if op == "*" => false,
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(op))) if op == "/" => true,
+            _ => return plan_err!("{SCALE_NAME}: the operator must be '*' or '/'"),
+        };
+        let ColumnarValue::Scalar(ScalarValue::Float64(Some(by))) = args.args[2] else {
+            return plan_err!("{SCALE_NAME}: the scalar must be a Float64 literal");
+        };
+        let histograms = args.args[0].to_array(args.number_rows)?;
+        let reader = HistogramsReader::try_new(&histograms).map_err(external)?;
+        let mut out = HistogramsBuilder::default();
+        for row in 0..args.number_rows {
+            for i in reader.row(row) {
+                let mut h = reader.get(i).map_err(external)?;
+                match divide {
+                    true => h.div(by),
+                    false => h.mul(by),
+                };
+                out.push(reader.timestamps()[i], &h);
+            }
+            out.finish_row();
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
+/// `promql_presence(samples, histograms)`: a 1 wherever a row has a sample of
+/// either kind.
+pub fn presence() -> Expr {
+    presence_udf().call(vec![col(SAMPLES), col(HISTOGRAMS)])
+}
+
+pub fn presence_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(Presence::default())
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Presence {
+    signature: Signature,
+}
+
+impl Default for Presence {
+    fn default() -> Self {
+        Self {
+            signature: Signature::exact(
+                vec![series::samples_type(), histograms_type()],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Presence {
+    fn name(&self) -> &str {
+        PRESENCE_NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(series::samples_type())
+    }
+
+    /// One list per row, never NULL.
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            PRESENCE_NAME,
+            series::samples_type(),
+            false,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let samples = args.args[0].to_array(args.number_rows)?;
+        let samples = samples.as_list::<i32>();
+        let (floats, _) = series::sample_slices(samples.values().as_struct());
+        let histograms = args.args[1].to_array(args.number_rows)?;
+        let reader = HistogramsReader::try_new(&histograms).map_err(external)?;
+        let mut ts = Vec::new();
+        let mut offsets = Vec::with_capacity(args.number_rows + 1);
+        offsets.push(0);
+        for (row, range) in samples.value_offsets().windows(2).enumerate() {
+            let from = ts.len();
+            ts.extend_from_slice(&floats[range[0] as usize..range[1] as usize]);
+            ts.extend_from_slice(&reader.timestamps()[reader.row(row)]);
+            // Two ascending runs, with no timestamp in both.
+            ts[from..].sort();
+            offsets.push(offset(ts.len())?);
+        }
+        let ones = vec![1.0; ts.len()];
+        let entries = StructArray::new(
+            series::sample_fields(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(ts)),
+                Arc::new(Float64Array::from(ones)),
+            ],
+            None,
+        );
+        Ok(ColumnarValue::Array(Arc::new(ListArray::new(
+            series::sample_item(),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(entries),
+            None,
+        ))))
+    }
 }
 
 /// [`BUCKETS_NAME`] over the `samples` column, and over the `histograms`
