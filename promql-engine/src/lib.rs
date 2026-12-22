@@ -39,6 +39,7 @@ pub(crate) mod error;
 pub(crate) mod explain;
 mod extended;
 pub(crate) mod function;
+pub mod histogram;
 pub(crate) mod labels;
 mod labelset;
 mod matcher;

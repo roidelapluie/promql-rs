@@ -3065,6 +3065,7 @@ dependencies = [
  "insta",
  "jemalloc_pprof",
  "promql-common",
+ "promql-model",
  "promql-parser",
  "regex",
  "regex-syntax",

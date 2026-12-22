@@ -125,6 +125,14 @@ An absent label is `""`, not NULL. Block columns are plain millisecond timestamp
 arrays, not run-end encoded. `Float64` preserves StaleNaN's exact `0x7ff0_0000_0000_0002` bits;
 nothing may cast it through an ordinary NaN.
 
+A selection that holds native-histogram samples declares one more column,
+`histograms`, a list of `(timestamp, histogram)` per row beside `samples`;
+`histogram.rs` defines its type and builds it. A timestamp is in at most one of
+the two lists, and a row then needs a sample in either. A stale marker is a
+histogram whose `sum` is StaleNaN. A selection of floats alone must not declare
+the column. No operator reads it yet, so planning such a selection fails rather
+than answering from the floats alone.
+
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the
 canonical four fields in that order, preserving field and schema metadata.
@@ -231,7 +239,8 @@ concatenating every chunk to use that helper.
 
 ## Non-goals
 
-Native histograms, exemplars, metadata and dictionary labels remain deferred.
+Evaluating native histograms, exemplars, metadata and dictionary labels remain
+deferred.
 A series crossing DataFusion partitions would require a distributed merge and
 is outside the contract. Downsampling/pre-aggregation hints do not specify a
 safe transformation. See [`engine.md`](engine.md) for evaluation, numerical

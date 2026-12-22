@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
-use datafusion::datasource::{provider_as_source, MemTable};
+use datafusion::datasource::{provider_as_source, MemTable, TableProvider};
 use datafusion::functions::string::expr_fn::concat_ws;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
@@ -54,6 +54,7 @@ use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
 use crate::error::EngineError;
+use crate::histogram::HISTOGRAMS;
 use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::matrix;
@@ -654,6 +655,13 @@ impl Planner<'_> {
             hints,
         )
         .await?;
+        // The evaluator binds the columns it knows and ignores the rest, so
+        // without this a query would be answered from the floats alone.
+        if table.schema().index_of(HISTOGRAMS).is_ok() {
+            return Err(EngineError::Unsupported(
+                "a selection holding native histograms".into(),
+            ));
+        }
         let label_names = table.label_names();
         let index = self.selectors;
         self.selectors += 1;
@@ -2019,6 +2027,62 @@ mod tests {
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
+    }
+
+    /// A store whose selections declare the `histograms` column.
+    #[derive(Debug)]
+    struct Histograms;
+
+    #[async_trait]
+    impl SeriesSource for Histograms {
+        async fn select(
+            &self,
+            _: &dyn Session,
+            _: &[LabelMatcher],
+            _: SelectHints,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            use datafusion::arrow::datatypes::{DataType, Field, Schema};
+            let mut fields = series::schema(&[]).fields().to_vec();
+            fields.push(Arc::new(Field::new(
+                HISTOGRAMS,
+                crate::histogram::histograms_type(),
+                false,
+            )));
+            fields.push(Arc::new(Field::new(
+                series::SERIES_ID,
+                DataType::UInt64,
+                false,
+            )));
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                Arc::new(Schema::new(fields)),
+            )))
+        }
+    }
+
+    /// The evaluator ignores columns it does not know, so every kind of
+    /// selector must refuse histograms instead of answering from the
+    /// floats beside them.
+    #[tokio::test]
+    async fn a_selection_holding_histograms_is_refused() {
+        let ctx = SessionContext::new();
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for query in [
+            "x",
+            "rate(x[5m])",
+            "timestamp(x)",
+            "absent_over_time(x[5m])",
+            "1 + sum(x)",
+        ] {
+            let expr = promql_parser::parse_expr(query).expect("query parses");
+            let planned = plan(&ctx.state(), &Histograms, &expr, &range, true).await;
+            let Err(e) = planned else {
+                panic!("{query} planned");
+            };
+            assert!(
+                matches!(&e, EngineError::Unsupported(m) if m.contains("native histograms")),
+                "{query}: {e:?}"
+            );
+        }
     }
 
     /// `getTimeRangesForSelector` at ccdfcea8: `anchored` reaches back a
