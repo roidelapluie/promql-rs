@@ -1850,6 +1850,18 @@ fn add_buckets_impl(
     buckets_b: &[f64],
     mut kahan: Option<(&mut Vec<f64>, Option<&[f64]>)>,
 ) {
+    // Where A starts with an empty span, which `Validate` accepts and
+    // instrumentation writes for a histogram without observations, upstream
+    // takes the bucket at its offset for A's first: it panics if A has none,
+    // and the query fails, or adds to a bucket further on. Go on from the
+    // first span that holds a bucket.
+    while let Some(&Span { offset, length: 0 }) = spans_a.first() {
+        spans_a.remove(0);
+        if let Some(next) = spans_a.first_mut() {
+            next.offset = next.offset.wrapping_add(offset);
+        }
+    }
+
     let mut started = false; // Upstream's iSpan == -1.
     let mut i_span: usize = 0;
     let mut i_bucket: usize = 0;

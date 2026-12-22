@@ -10,7 +10,7 @@ use promql_engine::{
     series, Engine, EngineOptions, ExecutionOptions, InstantResult, MemorySeriesSource, RangeQuery,
     Series,
 };
-use promql_model::histogram::{CounterResetHint, FloatHistogram};
+use promql_model::histogram::{CounterResetHint, FloatHistogram, Span};
 use promql_parser::SeriesDescription;
 
 const INTERVAL_MS: i64 = 30_000;
@@ -923,4 +923,51 @@ fn a_range_function_folds_every_window_afresh() {
         }
     }
     assert!(histograms > 100);
+}
+
+/// Client libraries write a histogram without observations as one empty
+/// span, and a TSDB stores it so. The first samples after it, or a sum with
+/// another series, must not fail on it.
+#[test]
+fn an_empty_first_span_is_a_histogram_without_buckets() {
+    let histogram = |length: u32| FloatHistogram {
+        count: f64::from(length),
+        sum: f64::from(length),
+        positive_spans: vec![Span { offset: 0, length }],
+        positive_buckets: vec![1.0; length as usize],
+        ..FloatHistogram::default()
+    };
+    let series = |pod: &str, lengths: [u32; 2]| {
+        let samples = lengths.iter().zip([0, 60_000]);
+        Series::new(&[("__name__", "g"), ("pod", pod)], vec![], vec![])
+            .unwrap()
+            .with_histograms(samples.map(|(n, t)| (t, histogram(*n))).collect())
+            .unwrap()
+    };
+    let source =
+        MemorySeriesSource::try_new(vec![series("a", [0, 1]), series("b", [1, 1])]).unwrap();
+    let engine = engine(8192);
+    for (query, at, count) in [
+        ("histogram_count(sum(g))", 0, 1.0),
+        ("histogram_count(avg(g))", 0, 0.5),
+        (r#"histogram_count(g{pod="a"} + on() g{pod="b"})"#, 0, 1.0),
+        (r#"histogram_count(g{pod="b"} + on() g{pod="a"})"#, 0, 1.0),
+        (r#"histogram_count(g{pod="a"} - on() g{pod="b"})"#, 0, -1.0),
+        (
+            r#"histogram_count(sum_over_time(g{pod="a"}[2m]))"#,
+            60_000,
+            1.0,
+        ),
+        (r#"histogram_count(delta(g{pod="a"}[61s]))"#, 60_000, 1.0),
+    ] {
+        let got = answers(&engine, &source, query, &RangeQuery::new(at, at, 1));
+        let [(_, points)] = got.as_slice() else {
+            panic!("{query}: {got:?}");
+        };
+        let [(_, Point::Float(bits))] = points.as_slice() else {
+            panic!("{query}: {points:?}");
+        };
+        let got = f64::from_bits(*bits);
+        assert!((got - count).abs() < 0.02, "{query}: {got}, not {count}");
+    }
 }

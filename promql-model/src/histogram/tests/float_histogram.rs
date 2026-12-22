@@ -904,3 +904,74 @@ fn extra_add() {
         );
     }
 }
+
+/// Not upstream's: there, an empty first span panics or puts a bucket in the
+/// wrong place. Every pair of layouts must add up to the counts by index.
+#[test]
+fn adding_to_an_empty_first_span() {
+    let layouts = [
+        vec![],
+        vec![sp(0, 0)],
+        vec![sp(0, 1)],
+        vec![sp(0, 0), sp(0, 2)],
+        vec![sp(0, 0), sp(2, 1)],
+        vec![sp(-1, 0), sp(1, 0), sp(1, 2)],
+        vec![sp(-1, 1), sp(0, 0), sp(1, 2)],
+        vec![sp(1, 2), sp(0, 0)],
+    ];
+    let histogram = |spans: &Vec<Span>, unit: f64| {
+        let buckets: Vec<f64> = (1..=spans.iter().map(|s| s.length).sum::<u32>())
+            .map(|i| f64::from(i) * unit)
+            .collect();
+        FloatHistogram {
+            count: 2.0 * buckets.iter().sum::<f64>(),
+            positive_spans: spans.clone(),
+            positive_buckets: buckets.clone(),
+            negative_spans: spans.clone(),
+            negative_buckets: buckets,
+            ..FloatHistogram::default()
+        }
+    };
+    let by_index = |spans: &[Span], buckets: &[f64]| {
+        let mut counts = std::collections::BTreeMap::new();
+        let (mut index, mut buckets) = (0, buckets.iter());
+        for span in spans {
+            index += span.offset;
+            for _ in 0..span.length {
+                counts.insert(index, *buckets.next().expect("a bucket for each index"));
+                index += 1;
+            }
+        }
+        assert_eq!(buckets.next(), None, "a bucket outside the spans");
+        counts
+    };
+    for a in &layouts {
+        for b in &layouts {
+            let (left, right) = (histogram(a, 1.0), histogram(b, 10.0));
+            let mut want = by_index(&left.positive_spans, &left.positive_buckets);
+            for (index, n) in by_index(&right.positive_spans, &right.positive_buckets) {
+                *want.entry(index).or_insert(0.0) += n;
+            }
+            let mut plain = left.clone();
+            plain.add(&right).unwrap();
+            let mut kahan = left.clone();
+            let (compensation, _) = kahan.kahan_add(&right, None).unwrap();
+            assert_eq!(
+                compensation.positive_buckets.len(),
+                kahan.positive_buckets.len()
+            );
+            for h in [plain, kahan] {
+                assert_eq!(
+                    by_index(&h.positive_spans, &h.positive_buckets),
+                    want,
+                    "{a:?} + {b:?}"
+                );
+                assert_eq!(
+                    by_index(&h.negative_spans, &h.negative_buckets),
+                    want,
+                    "{a:?} + {b:?}"
+                );
+            }
+        }
+    }
+}
