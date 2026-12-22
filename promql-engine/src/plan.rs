@@ -657,7 +657,16 @@ impl Planner<'_> {
         .await?;
         // The evaluator binds the columns it knows and ignores the rest, so
         // without this a query would be answered from the floats alone.
-        if table.schema().index_of(HISTOGRAMS).is_ok() {
+        // The name is reserved: a column of another type is more likely a
+        // source's mistake than one of its own fields.
+        if let Ok(field) = table.schema().field_with_name(HISTOGRAMS) {
+            let expected = crate::histogram::histograms_type();
+            if field.data_type() != &expected {
+                return Err(EngineError::Schema(format!(
+                    "`{HISTOGRAMS}` is {}, expected {expected}",
+                    field.data_type()
+                )));
+            }
             return Err(EngineError::Unsupported(
                 "a selection holding native histograms".into(),
             ));
@@ -2031,7 +2040,7 @@ mod tests {
 
     /// A store whose selections declare the `histograms` column.
     #[derive(Debug)]
-    struct Histograms;
+    struct Histograms(datafusion::arrow::datatypes::DataType);
 
     #[async_trait]
     impl SeriesSource for Histograms {
@@ -2043,11 +2052,7 @@ mod tests {
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
             use datafusion::arrow::datatypes::{DataType, Field, Schema};
             let mut fields = series::schema(&[]).fields().to_vec();
-            fields.push(Arc::new(Field::new(
-                HISTOGRAMS,
-                crate::histogram::histograms_type(),
-                false,
-            )));
+            fields.push(Arc::new(Field::new(HISTOGRAMS, self.0.clone(), false)));
             fields.push(Arc::new(Field::new(
                 series::SERIES_ID,
                 DataType::UInt64,
@@ -2066,6 +2071,7 @@ mod tests {
     async fn a_selection_holding_histograms_is_refused() {
         let ctx = SessionContext::new();
         let range = RangeQuery::new(0, 60_000, 30_000);
+        let source = Histograms(crate::histogram::histograms_type());
         for query in [
             "x",
             "rate(x[5m])",
@@ -2074,7 +2080,7 @@ mod tests {
             "1 + sum(x)",
         ] {
             let expr = promql_parser::parse_expr(query).expect("query parses");
-            let planned = plan(&ctx.state(), &Histograms, &expr, &range, true).await;
+            let planned = plan(&ctx.state(), &source, &expr, &range, true).await;
             let Err(e) = planned else {
                 panic!("{query} planned");
             };
@@ -2083,6 +2089,16 @@ mod tests {
                 "{query}: {e:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_histograms_column_of_another_type_is_a_schema_error() {
+        let ctx = SessionContext::new();
+        let source = Histograms(datafusion::arrow::datatypes::DataType::UInt64);
+        let expr = promql_parser::parse_expr("x").expect("query parses");
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        let planned = plan(&ctx.state(), &source, &expr, &range, true).await;
+        assert!(matches!(planned, Err(EngineError::Schema(_))));
     }
 
     /// `getTimeRangesForSelector` at ccdfcea8: `anchored` reaches back a

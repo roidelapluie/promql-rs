@@ -82,6 +82,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::error::ArrowError;
 
 use crate::error::SeriesError;
+use crate::histogram::HISTOGRAMS;
 
 /// A message-only [`SeriesError`]. A macro rather than a helper so each
 /// site keeps `format!`'s inline captures.
@@ -851,7 +852,13 @@ fn replace_column(
 /// and the ones outside the range are never touched. A batch whose rows
 /// all lie inside the range — the common case for a store that already
 /// pruned by time — is handed back untouched.
+///
+/// A batch with a `histograms` column is refused: only the floats are
+/// clipped, and histograms outside the range would stay behind unnoticed.
 pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBatch, SeriesError> {
+    if batch.column_by_name(HISTOGRAMS).is_some() {
+        return Err(invalid!("cannot clip a batch with a `{HISTOGRAMS}` column"));
+    }
     let samples = batch
         .column_by_name(SAMPLES)
         .expect("canonical")
@@ -1044,6 +1051,27 @@ mod tests {
     fn series(labels: &[(&str, &str)], samples: &[(i64, f64)]) -> Series {
         let (ts, vs) = samples.iter().copied().unzip();
         Series::new(labels, ts, vs).unwrap()
+    }
+
+    #[test]
+    fn clip_refuses_histograms_rather_than_keep_them_all() {
+        let floats = encode(&[], &[series(&[], &[(10, 1.0)])], ONE_BLOCK).unwrap();
+        assert!(clip(&floats, 0, 15).is_ok());
+
+        let mut histograms = crate::histogram::HistogramsBuilder::default();
+        histograms.push(20, &Default::default());
+        histograms.finish_row();
+        let mut fields = floats.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            HISTOGRAMS,
+            crate::histogram::histograms_type(),
+            false,
+        )));
+        let mut columns = floats.columns().to_vec();
+        columns.push(Arc::new(histograms.finish()));
+        let mixed = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let e = clip(&mixed, 0, 15).unwrap_err();
+        assert!(e.to_string().contains("`histograms`"), "{e}");
     }
 
     /// Consecutive series of one label set join; a label set that comes

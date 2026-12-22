@@ -128,7 +128,11 @@ nothing may cast it through an ordinary NaN.
 A selection that holds native-histogram samples declares one more column,
 `histograms`, a list of `(timestamp, histogram)` per row beside `samples`;
 `histogram.rs` defines its type and builds it. A timestamp is in at most one of
-the two lists, and a row then needs a sample in either. A stale marker is a
+the two lists, and a row then needs a sample in either. The name is reserved:
+a column called `histograms` of any other type is a schema error. Chunks of an
+identity ascend by their earliest timestamp across both lists, and overlap is
+decided across both: a timestamp an earlier chunk has passed is skipped whatever
+its sample type. A stale marker is a
 histogram whose `sum` is StaleNaN. A selection of floats alone must not declare
 the column. No operator reads it yet, so planning such a selection fails rather
 than answering from the floats alone.
