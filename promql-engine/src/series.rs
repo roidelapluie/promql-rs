@@ -667,8 +667,9 @@ pub fn decode(batches: &[RecordBatch]) -> Result<Vec<Series>, SeriesError> {
             .expect("validated")
             .as_list::<i32>();
         let histograms = batch.column_by_name(HISTOGRAMS);
+        let is_empty = is_empty_row(batch);
         for row in 0..batch.num_rows() {
-            if is_empty_row(batch, row) {
+            if is_empty(row) {
                 continue;
             }
             out.push(Series {
@@ -681,12 +682,13 @@ pub fn decode(batches: &[RecordBatch]) -> Result<Vec<Series>, SeriesError> {
     Ok(out)
 }
 
-/// Whether a row holds no sample of either kind.
-fn is_empty_row(batch: &RecordBatch, row: usize) -> bool {
-    [SAMPLES, HISTOGRAMS]
-        .iter()
-        .filter_map(|name| batch.column_by_name(name))
-        .all(|lists| lists.as_list::<i32>().value_length(row) == 0)
+/// Whether a row of `batch` holds no sample of either kind. The columns are
+/// looked up here, once, and not for every row.
+fn is_empty_row(batch: &RecordBatch) -> impl Fn(usize) -> bool + '_ {
+    let lists = |name| batch.column_by_name(name).map(|c| c.as_list::<i32>());
+    let samples = lists(SAMPLES).expect("validated");
+    let histograms = lists(HISTOGRAMS);
+    move |row| samples.value_length(row) == 0 && histograms.is_none_or(|h| h.value_length(row) == 0)
 }
 
 /// [`decode`]'s evaluated rows joined into a Prometheus matrix, following
@@ -806,11 +808,11 @@ fn coalesce_samples(run: &[Series]) -> Result<StructArray, SeriesError> {
 /// samples, so only row-sized columns and offsets need filtering; copying
 /// the sample children would duplicate the answer for no semantic change.
 pub fn drop_empty(batch: &RecordBatch) -> RecordBatch {
-    if (0..batch.num_rows()).all(|row| !is_empty_row(batch, row)) {
+    let is_empty = is_empty_row(batch);
+    if !(0..batch.num_rows()).any(&is_empty) {
         return batch.clone();
     }
-    let mask =
-        BooleanArray::from_iter((0..batch.num_rows()).map(|row| Some(!is_empty_row(batch, row))));
+    let mask = BooleanArray::from_iter((0..batch.num_rows()).map(|row| Some(!is_empty(row))));
     let predicate = FilterBuilder::new(&mask).optimize().build();
     let kept = |lists: &ListArray| -> ArrayRef {
         let mut offsets = Vec::with_capacity(predicate.count() + 1);
