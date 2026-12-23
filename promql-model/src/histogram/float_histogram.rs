@@ -1855,11 +1855,12 @@ fn add_buckets_impl(
     // takes the bucket at its offset for A's first: it panics if A has none,
     // and the query fails, or adds to a bucket further on. Go on from the
     // first span that holds a bucket.
-    while let Some(&Span { offset, length: 0 }) = spans_a.first() {
-        spans_a.remove(0);
-        if let Some(next) = spans_a.first_mut() {
-            next.offset = next.offset.wrapping_add(offset);
-        }
+    let empty = spans_a.iter().take_while(|span| span.length == 0).count();
+    let skipped = spans_a
+        .drain(..empty)
+        .fold(0i32, |sum, span| sum.wrapping_add(span.offset));
+    if let Some(first) = spans_a.first_mut() {
+        first.offset = first.offset.wrapping_add(skipped);
     }
 
     let mut started = false; // Upstream's iSpan == -1.
