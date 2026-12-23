@@ -378,8 +378,7 @@ not a numerical expectation change.
 Native histograms are read by selectors, range functions, the `histogram_*`
 functions, `sum`, `avg` and the binary operators; what upstream drops them from
 drops them here. The trim operators `</` and `>/` answer only for a histogram on
-the left of a float and keep its name; between vectors they are always planned
-over both kinds of samples, because a pair they do not answer is no match.
+the left of a float and keep its name; a pair they do not answer is no match.
 `anchored` and `smoothed` selectors and bare range selectors
 refuse a selection that holds them. Series crossing partitions would
 require a distributed merge. This work adds neither aggregation fusion,

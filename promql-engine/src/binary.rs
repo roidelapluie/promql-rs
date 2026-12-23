@@ -2058,7 +2058,8 @@ fn evaluate_groups(config: &BinaryConfig, groups: &[GroupState]) -> Result<ListA
     let mut total_buckets = 0usize;
     let mut total_samples = 0usize;
     for group in groups {
-        let buckets = group.pairs(config, |lhs, rhs| Ok(Some((lhs, rhs))))?;
+        // Two floats have no answer to a trim, and what has none is no match.
+        let buckets = group.pairs(config, |lhs, rhs| Ok((!op.is_trim()).then_some((lhs, rhs))))?;
         for b in &buckets {
             total_samples = total_samples
                 .checked_add(b.timestamps.len())
