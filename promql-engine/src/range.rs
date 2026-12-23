@@ -24,6 +24,7 @@ pub enum Func {
     MinOverTime,
     MaxOverTime,
     CountOverTime,
+    FirstOverTime,
     LastOverTime,
     PresentOverTime,
     StddevOverTime,
@@ -46,6 +47,7 @@ impl Func {
             "min_over_time" => Func::MinOverTime,
             "max_over_time" => Func::MaxOverTime,
             "count_over_time" => Func::CountOverTime,
+            "first_over_time" => Func::FirstOverTime,
             "last_over_time" => Func::LastOverTime,
             "present_over_time" => Func::PresentOverTime,
             "stddev_over_time" => Func::StddevOverTime,
@@ -69,6 +71,7 @@ impl Func {
             Func::MinOverTime => "min_over_time",
             Func::MaxOverTime => "max_over_time",
             Func::CountOverTime => "count_over_time",
+            Func::FirstOverTime => "first_over_time",
             Func::LastOverTime => "last_over_time",
             Func::PresentOverTime => "present_over_time",
             Func::StddevOverTime => "stddev_over_time",
@@ -98,18 +101,20 @@ impl Func {
         }
     }
 
-    /// Every range function drops `__name__` except `last_over_time`,
-    /// which "acts like offset" (`dropName` in `evalCall`).
+    /// Every range function drops `__name__` except `first_over_time` and
+    /// `last_over_time`, which "act like offset" (`dropName` in `evalCall`).
     pub fn drops_metric_name(&self) -> bool {
-        !matches!(self, Func::LastOverTime)
+        !matches!(self, Func::FirstOverTime | Func::LastOverTime)
     }
 }
 
-/// A window fold: an ordinary one-arg range function, or `predict_linear`
-/// with its scalar horizon. Lives under [`crate::buffer::Kernel::Range`] so
-/// the top-level kernel split stays selector vs window.
+/// A window fold: an ordinary one-arg range function, or a two-arg window op
+/// with a scalar parameter (`predict_linear` horizon, `quantile_over_time`
+/// quantile). Lives under [`crate::buffer::Kernel::Range`] so the top-level
+/// kernel split stays selector vs window.
 ///
-/// The horizon is `f64` bits so the logical node stays `Eq`/`Hash` for NaN.
+/// Scalar parameters are stored as `f64` bits so the logical node stays
+/// `Eq`/`Hash` for NaN.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum RangeOp {
     Func(Func),
@@ -125,6 +130,7 @@ pub enum RangeOp {
     /// A bare anchored or smoothed range selector as an instant query's
     /// result: `extendFloats`. Emits points under their own timestamps.
     Extend(Boundary),
+    QuantileOverTime(u64),
 }
 
 /// The modifier on an anchored or smoothed range selector.
@@ -148,11 +154,16 @@ impl RangeOp {
         Self::PredictLinear(seconds.to_bits())
     }
 
+    pub fn quantile_over_time(phi: f64) -> Self {
+        Self::QuantileOverTime(phi.to_bits())
+    }
+
     pub fn drops_metric_name(&self) -> bool {
         match self {
             RangeOp::Func(func) | RangeOp::Bounded(func, _) => func.drops_metric_name(),
             RangeOp::PredictLinear(_) => true,
             RangeOp::Smooth | RangeOp::Extend(_) => false,
+            RangeOp::QuantileOverTime(_) => true,
         }
     }
 }
@@ -166,6 +177,34 @@ impl fmt::Debug for RangeOp {
             RangeOp::Bounded(func, boundary) => write!(f, "{func:?}({boundary:?})"),
             RangeOp::Smooth => write!(f, "Smooth"),
             RangeOp::Extend(boundary) => write!(f, "Extend({boundary:?})"),
+            RangeOp::QuantileOverTime(phi) => write!(f, "QuantileOverTime({phi})"),
+        }
+    }
+}
+
+/// Range operations whose output depends only on the samples in the window,
+/// without needing the evaluation step timestamp (unlike [`RangeOp::PredictLinear`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+pub enum PureWindowOp {
+    Func(Func),
+    QuantileOverTime(u64),
+}
+
+impl PureWindowOp {
+    fn value_work(self, samples: usize) -> usize {
+        match self {
+            Self::Func(func) => func.value_work(samples),
+            Self::QuantileOverTime(_) => samples,
+        }
+    }
+}
+
+impl From<PureWindowOp> for Fold {
+    #[inline]
+    fn from(op: PureWindowOp) -> Self {
+        match op {
+            PureWindowOp::Func(func) => Self::Func(func),
+            PureWindowOp::QuantileOverTime(phi) => Self::QuantileOverTime(f64::from_bits(phi)),
         }
     }
 }
@@ -194,17 +233,20 @@ pub(crate) enum Fold {
     Bounded(Func, Boundary),
     /// See [`RangeOp::Smooth`].
     Smooth,
+    /// [`quantile_over_time`] at this quantile.
+    QuantileOverTime(f64),
 }
 
 impl Fold {
-    /// Over a window of floats.
+    /// Over a window of floats. `scratch` is reused between steps.
     #[inline]
-    pub(crate) fn of(self, w: &Window) -> Option<f64> {
+    pub(crate) fn of(self, w: &Window, scratch: &mut Vec<f64>) -> Option<f64> {
         match self {
             Fold::Func(func) => evaluate(func, w),
             Fold::PredictLinear { seconds, at } => predict_linear(w, seconds, at),
             Fold::Bounded(func, boundary) => extended::bounded(func, boundary, w),
             Fold::Smooth => extended::smooth(w),
+            Fold::QuantileOverTime(phi) => quantile_over_time(w, phi, scratch),
         }
     }
 }
@@ -217,8 +259,14 @@ pub(crate) trait Answers {
     /// The value of one window. The caller charges the samples walked, so
     /// `budget` is only for what a sample costs beyond that.
     #[inline]
-    fn fold(&mut self, fold: Fold, w: &Window, _budget: &mut WorkBudget) -> Option<f64> {
-        fold.of(w)
+    fn fold(
+        &mut self,
+        fold: Fold,
+        w: &Window,
+        scratch: &mut Vec<f64>,
+        _budget: &mut WorkBudget,
+    ) -> Option<f64> {
+        fold.of(w, scratch)
     }
 }
 
@@ -252,6 +300,7 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         Func::MinOverTime => math::min_of(w.vs),
         Func::MaxOverTime => math::max_of(w.vs),
         Func::CountOverTime => Some(w.vs.len() as f64),
+        Func::FirstOverTime => Some(w.vs[0]),
         Func::LastOverTime => Some(w.vs[w.vs.len() - 1]),
         Func::PresentOverTime => Some(1.0),
         Func::StddevOverTime => Some(math::variance_of(w.vs).sqrt()),
@@ -324,6 +373,19 @@ pub(crate) fn linear_regression(ts: &[i64], vs: &[f64], intercept_ms: i64) -> Op
 pub fn predict_linear(w: &Window, seconds: f64, intercept_ms: i64) -> Option<f64> {
     let (slope, intercept) = linear_regression(w.ts, w.vs, intercept_ms)?;
     Some(slope * seconds + intercept)
+}
+
+/// `funcQuantileOverTime` in Prometheus (`promql/functions.go`): the
+/// `phi`-quantile of the samples in `w`, copying `w.vs` into `scratch`
+/// so [`math::quantile`] can partition in place without allocating per step.
+pub fn quantile_over_time(w: &Window, phi: f64, scratch: &mut Vec<f64>) -> Option<f64> {
+    if w.vs.is_empty() {
+        return None;
+    }
+
+    scratch.clear();
+    scratch.extend_from_slice(w.vs);
+    Some(math::quantile(phi, scratch))
 }
 
 /// `result` in `extrapolatedRate`: the span of the window plus, for a
@@ -616,7 +678,7 @@ pub(crate) fn advance_range(
     context: &EvalContext,
     ts: &[i64],
     vs: &[f64],
-    func: Func,
+    func: PureWindowOp,
     budget: &mut WorkBudget,
     answers: &mut impl Answers,
 ) {
@@ -628,11 +690,13 @@ pub(crate) fn advance_range(
         next_step,
         last_t,
         pinned_value,
+        scratch,
         ..
     } = it;
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
     let steps = context.steps();
+
     if p.window_ms <= 0 || *next_step >= steps {
         return;
     }
@@ -663,7 +727,7 @@ pub(crate) fn advance_range(
         let value = *pinned_value.get_or_insert_with(|| {
             let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
             let h = ts.partition_point(|t| *t <= range_end);
-            let value = answers.fold(Fold::Func(func), &window(l, h, range_end), budget);
+            let value = answers.fold(func.into(), &window(l, h, range_end), scratch, budget);
             budget.account_kernel(func.value_work(h - l));
             value
         });
@@ -709,7 +773,8 @@ pub(crate) fn advance_range(
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = answers.fold(Fold::Func(func), &window(l, h, range_end), budget) {
+                let w = window(l, h, range_end);
+                if let Some(v) = answers.fold(func.into(), &w, scratch, budget) {
                     answers.push(step, v);
                 }
                 budget.account_kernel(func.value_work(h - l));
@@ -778,6 +843,7 @@ pub(crate) fn advance_predict_linear(
         hi,
         next_step,
         last_t,
+        scratch,
         ..
     } = it;
     let p = context.params();
@@ -812,7 +878,7 @@ pub(crate) fn advance_predict_linear(
                 return;
             }
             let fold = Fold::PredictLinear { seconds, at: step };
-            if let Some(value) = answers.fold(fold, &w, budget) {
+            if let Some(value) = answers.fold(fold, &w, scratch, budget) {
                 answers.push(step, value);
             }
             budget.account_kernel(h - l);
@@ -851,7 +917,7 @@ pub(crate) fn advance_predict_linear(
         // Intercept is the evaluation step, not `range_end`: with an
         // offset those differ, and upstream still passes `enh.Ts`.
         let fold = Fold::PredictLinear { seconds, at: step };
-        if let Some(value) = answers.fold(fold, &window(l, h, range_end), budget) {
+        if let Some(value) = answers.fold(fold, &window(l, h, range_end), scratch, budget) {
             answers.push(step, value);
         }
         budget.account_kernel(h - l);
@@ -1140,6 +1206,7 @@ mod tests {
         assert_eq!(one(Func::MinOverTime), 2.0);
         assert_eq!(one(Func::MaxOverTime), 11.0);
         assert_eq!(one(Func::CountOverTime), 10.0);
+        assert_eq!(one(Func::FirstOverTime), 2.0);
         assert_eq!(one(Func::LastOverTime), 11.0);
         assert_eq!(one(Func::Changes), 9.0);
         assert_eq!(one(Func::Resets), 0.0);
@@ -1148,6 +1215,20 @@ mod tests {
         // 2..=11 in steps of one: the variance of ten consecutive integers.
         assert_eq!(one(Func::StdvarOverTime), 8.25);
         assert_eq!(one(Func::StddevOverTime), 8.25f64.sqrt());
+    }
+
+    /// `counter()` is monotonic, so in the family above the first sample is
+    /// also the minimum. `funcFirstOverTime` takes `Floats[0]`: pin it on a
+    /// window whose oldest, smallest and last samples differ, and on a
+    /// leading NaN (a sample) and stale marker (not one).
+    #[test]
+    fn first_over_time_is_the_oldest_sample_not_the_smallest() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let ts = [60 * S, 120 * S, 180 * S, 240 * S];
+        let first = |vs: [f64; 4]| run(Func::FirstOverTime, &ts, &vs, at_5m())[0].1;
+        assert_eq!(first([5.0, 2.0, 9.0, 3.0]), 5.0);
+        assert!(first([f64::NAN, 2.0, 9.0, 3.0]).is_nan());
+        assert_eq!(first([stale, 2.0, 9.0, 3.0]), 2.0);
     }
 
     /// The window's edges decide what the variance sees: a single sample is
@@ -1236,7 +1317,7 @@ mod tests {
     /// recomputes both bounds per step with `partition_point`, so it
     /// pins each walk against an independent oracle rather than
     /// against itself.
-    const ALL: [Func; 17] = [
+    const ALL: [Func; 18] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -1247,6 +1328,7 @@ mod tests {
         Func::MinOverTime,
         Func::MaxOverTime,
         Func::CountOverTime,
+        Func::FirstOverTime,
         Func::LastOverTime,
         Func::PresentOverTime,
         Func::StddevOverTime,
@@ -1447,7 +1529,7 @@ mod tests {
                 &context,
                 &bts,
                 &bvs,
-                func,
+                PureWindowOp::Func(func),
                 &mut WorkBudget::new(usize::MAX),
                 &mut |t, v| out.push((t, v)),
             );
@@ -1463,7 +1545,7 @@ mod tests {
             &context,
             &bts,
             &bvs,
-            func,
+            PureWindowOp::Func(func),
             &mut WorkBudget::new(usize::MAX),
             &mut |t, v| out.push((t, v)),
         );

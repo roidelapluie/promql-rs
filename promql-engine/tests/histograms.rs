@@ -1074,30 +1074,44 @@ fn range_functions_see_both_kinds() {
             .collect()
     }
     type Of = fn(&[Point]) -> Option<Point>;
-    let cases: [(&str, Of); 6] = [
-        ("count_over_time", |w| number(w.len() as f64)),
-        ("present_over_time", |_| number(1.0)),
-        ("last_over_time", |w| w.last().cloned()),
-        ("changes", |w| {
+    let cases: [(&str, Of); 8] = [
+        ("count_over_time(", |w| number(w.len() as f64)),
+        ("present_over_time(", |_| number(1.0)),
+        ("first_over_time(", |w| w.first().cloned()),
+        ("last_over_time(", |w| w.last().cloned()),
+        ("changes(", |w| {
             pairs(w, |prev, curr| match (prev, curr) {
                 (Point::Histogram(p), Point::Histogram(c)) => !c.equals(p),
                 (p, c) => p != c,
             })
         }),
-        ("resets", |w| {
+        ("resets(", |w| {
             pairs(w, |prev, curr| match (prev, curr) {
                 (Point::Histogram(p), Point::Histogram(c)) => c.detect_reset(p),
                 (Point::Float(p), Point::Float(c)) => f64::from_bits(*c) < f64::from_bits(*p),
                 _ => true,
             })
         }),
-        ("max_over_time", |w| {
+        ("max_over_time(", |w| {
             floats(w).into_iter().reduce(f64::max).and_then(number)
+        }),
+        ("quantile_over_time(0.75, ", |w| {
+            let mut vs = floats(w);
+            // NaN is the smallest there is.
+            vs.sort_by(|a, b| b.is_nan().cmp(&a.is_nan()).then(a.total_cmp(b)));
+            let rank = 0.75 * vs.len().checked_sub(1)? as f64;
+            let (lower, upper) = (vs[rank.floor() as usize], vs[rank.ceil() as usize]);
+            let weight = rank.fract();
+            number(if lower == upper {
+                lower
+            } else {
+                lower * (1.0 - weight) + upper * weight
+            })
         }),
     ];
     for (func, of) in cases {
         for window_ms in [20_000, 60_000, 150_000] {
-            let query = format!("{func}(x[{window_ms}ms])");
+            let query = format!("{func}x[{window_ms}ms])");
             for batch_size in [1, 8192] {
                 let engine = engine(batch_size);
                 for (layout, source) in layouts() {
@@ -1163,6 +1177,10 @@ fn a_range_function_folds_every_window_afresh() {
         "predict_linear(x[2m], 60)",
         "rate(x[2m] @ 100)",
         "last_over_time(x[1m] @ 100)",
+        "first_over_time(x[2m] offset 10s)",
+        "first_over_time(x[2m] @ 100)",
+        "quantile_over_time(0.3, x[2m])",
+        "quantile_over_time(0.3, x[2m] @ 100)",
         "predict_linear(x[2m] @ 100, 60)",
         "x smoothed",
         "x @ 100 smoothed",

@@ -8,9 +8,9 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 908 of 1056 evals pass (86.0%).**
+**Core: 921 of 1056 evals pass (87.2%).**
 
-- Native histograms: 796 of 876 pass.
+- Native histograms: 799 of 876 pass.
 - Subqueries: 0 of 79 pass.
 - Experimental (flag-gated): 203 of 541 pass, run with every gate open and never in `SUPPORTED.toml`; `docs/feature-flags.md` lists the flags.
   - `promql-experimental-functions`: 13 of 282
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 139 of 153
   - `promql-binop-fill-modifiers`: 49 of 49
 
-All but the flag-gated: **1704 of 2011 evals pass** (84.7%).
+All but the flag-gated: **1720 of 2011 evals pass** (85.5%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 908 |
-| not passing | 148 |
+| passing | 921 |
+| not passing | 135 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -36,21 +36,20 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 
 | failing evals | reason |
 |---:|---|
-| 56 | missing features |
-| 92 | unattributed |
-| 148 | **total** |
+| 44 | missing features |
+| 91 | unattributed |
+| 135 | **total** |
 
 ## Missing features
 
 | evals blocked | feature |
 |---:|---|
 | 19 | the topk aggregation |
-| 12 | the quantile_over_time function |
 | 9 | the quantile aggregation |
 | 7 | the bottomk aggregation |
 | 6 | the count_values aggregation |
-| 1 | the first_over_time function |
 | 1 | the predict_linear function with a scalar argument that changes between steps |
+| 1 | the quantile_over_time function with a scalar argument that changes between steps |
 | 1 | the scalar function |
 
 ## Unattributed failures
@@ -157,10 +156,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `rate(counter_total{type="overlap"}[3m]) @ 240000`
 - `rate(counter_total[3m]) @ 240000`
 
-### type_and_unit (1)
-
-- `absent(http_requests_total{__type__="counter", __unit__="request", job="nonexistent"}) @ 3000000`
-
 ## By file
 
 | file | evals | native histograms | subquery | flag-gated | passing | passing core | |
@@ -179,9 +174,9 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | collision | 2 | 0 | 0 | 0 | 2 (100%) | 2 of 2 (100%) | core green |
 | subquery | 41 | 2 | 37 | 0 | 2 (5%) | 2 of 2 (100%) | core green |
 | fill-modifier | 1 | 0 | 0 | 49 | 1 (100%) | 1 of 1 (100%) | core green |
-| type_and_unit | 65 | 0 | 0 | 0 | 62 (95%) | 62 of 65 (95%) |  |
-| functions | 399 | 107 | 8 | 142 | 371 (93%) | 270 of 284 (95%) |  |
-| name_label_dropping | 30 | 0 | 1 | 0 | 26 (87%) | 26 of 29 (90%) |  |
+| functions | 399 | 107 | 8 | 142 | 385 (96%) | 281 of 284 (99%) |  |
+| type_and_unit | 65 | 0 | 0 | 0 | 63 (97%) | 63 of 65 (97%) |  |
+| name_label_dropping | 30 | 0 | 1 | 0 | 27 (90%) | 27 of 29 (93%) |  |
 | at_modifier | 77 | 0 | 31 | 1 | 38 (49%) | 38 of 46 (83%) |  |
 | aggregators | 165 | 35 | 0 | 2 | 109 (66%) | 93 of 130 (72%) |  |
 | bitwise | 87 | 18 | 0 | 0 | 0 (0%) | 0 of 69 (0%) |  |

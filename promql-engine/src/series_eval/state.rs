@@ -167,7 +167,13 @@ where
         self.out.push(t, v);
     }
 
-    fn fold(&mut self, fold: Fold, w: &Window, budget: &mut WorkBudget) -> Option<f64> {
+    fn fold(
+        &mut self,
+        fold: Fold,
+        w: &Window,
+        _scratch: &mut Vec<f64>,
+        budget: &mut WorkBudget,
+    ) -> Option<f64> {
         (self.fold)(fold, w, budget)
     }
 }

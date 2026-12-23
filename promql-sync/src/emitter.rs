@@ -316,6 +316,8 @@ mod tests {
             "series_description",
             "series_values",
             "series_item",
+            "histogram_desc_map",
+            "bucket_set",
             "metric",
             "label_set",
         ] {
@@ -325,25 +327,35 @@ mod tests {
             );
         }
 
-        // Skip-list rules must not appear.
-        for rule in &["histogram_desc_map", "bucket_set"] {
-            assert!(
-                !result.rules_emitted.iter().any(|r| r == rule),
-                "rule {rule} should have been skipped"
-            );
-        }
-
-        // `series_item`'s histogram alternatives reference skipped
-        // rules, so they must have been filtered out of the emitted
-        // rule while the float alternatives survive.
+        // The histogram alternatives of a series description survive too.
         assert!(result
             .text
             .contains("series_value signed_number 'TIMES' uint"));
-        assert!(!result.text.contains("histogram_series_value"));
+        assert!(result.text.contains("histogram_series_value 'TIMES' uint"));
 
         // Upstream's `EOF` token has no id on our side; alts using it
         // are dropped via `skip_tokens`.
         assert!(!result.text.contains("'EOF'"));
+    }
+
+    /// `grammar.y` says DO NOT EDIT: pin that it is byte for byte what
+    /// `promql-sync generate-grammar` writes, so a hand edit, or a sidecar
+    /// or upstream change that was not regenerated, fails CI.
+    #[test]
+    fn committed_grammar_matches_the_generator() {
+        let base = locate_crate_dir();
+        let sc = Sidecar::load(
+            &base.join("grammar-actions.toml"),
+            &base.join("grammar-tokens.toml"),
+        )
+        .expect("load sidecars");
+        let result = emit_from_paths(&base.join("upstream/generated_parser.y"), &sc).expect("emit");
+        let committed =
+            std::fs::read_to_string(base.join("src/grammar.y")).expect("read grammar.y");
+        assert!(
+            committed == result.text,
+            "promql-parser/src/grammar.y is stale: run `promql-sync generate-grammar`"
+        );
     }
 
     fn locate_crate_dir() -> std::path::PathBuf {

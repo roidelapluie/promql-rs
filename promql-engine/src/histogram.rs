@@ -586,6 +586,7 @@ impl Entries {
 }
 
 /// A sample of either kind.
+#[derive(Clone)]
 pub(crate) enum Payload {
     Float(f64),
     Histogram(FloatHistogram),

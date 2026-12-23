@@ -3075,6 +3075,7 @@ dependencies = [
  "thiserror",
  "tikv-jemallocator",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -3109,7 +3110,6 @@ dependencies = [
  "clap",
  "reqwest",
  "serde",
- "serde_json",
  "sha2 0.10.9",
  "toml",
 ]

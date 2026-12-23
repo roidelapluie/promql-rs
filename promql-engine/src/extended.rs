@@ -37,16 +37,30 @@ pub(crate) fn evaluate(
                 answers.push(t, v);
             }
         }
-    } else if let Some(v) = answers.fold(fold_of(op), w, budget) {
+    } else if let Some(v) = fold(op, w, budget, answers) {
         answers.push(step, v);
     }
+}
+
+/// The value of `op` at the bounds of `w`.
+fn fold(
+    op: RangeOp,
+    w: &Window,
+    budget: &mut WorkBudget,
+    answers: &mut impl Answers,
+) -> Option<f64> {
+    // Only a quantile fills the scratch space, and none is evaluated here.
+    answers.fold(fold_of(op), w, &mut Vec::new(), budget)
 }
 
 fn fold_of(op: RangeOp) -> Fold {
     match op {
         RangeOp::Bounded(func, boundary) => Fold::Bounded(func, boundary),
         RangeOp::Smooth => Fold::Smooth,
-        RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::Extend(_) => {
+        RangeOp::Func(_)
+        | RangeOp::PredictLinear(_)
+        | RangeOp::QuantileOverTime(_)
+        | RangeOp::Extend(_) => {
             unreachable!("{op:?} has no value at the bounds")
         }
     }
@@ -357,7 +371,7 @@ pub(crate) fn advance_extended(
             return;
         }
         let value = *pinned_value.get_or_insert_with(|| {
-            let value = answers.fold(fold_of(op), &w, budget);
+            let value = fold(op, &w, budget, answers);
             budget.account_kernel(h - l);
             value
         });
@@ -425,7 +439,7 @@ mod tests {
     }
 
     fn value(op: RangeOp, w: &Window) -> Option<f64> {
-        fold_of(op).of(w)
+        fold_of(op).of(w, &mut Vec::new())
     }
 
     fn points(op: RangeOp, w: &Window) -> Vec<(i64, f64)> {

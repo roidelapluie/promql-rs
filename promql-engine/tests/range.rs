@@ -64,6 +64,7 @@ fn increase_and_the_over_time_family_at_one_step() {
     assert_eq!(one("min_over_time(http_requests_total[5m])"), 2.0);
     assert_eq!(one("max_over_time(http_requests_total[5m])"), 11.0);
     assert_eq!(one("count_over_time(http_requests_total[5m])"), 10.0);
+    assert_eq!(one("first_over_time(http_requests_total[5m])"), 2.0);
     assert_eq!(one("last_over_time(http_requests_total[5m])"), 11.0);
     assert_eq!(one("present_over_time(http_requests_total[5m])"), 1.0);
     assert_eq!(one("changes(http_requests_total[5m])"), 9.0);
@@ -72,18 +73,24 @@ fn increase_and_the_over_time_family_at_one_step() {
     assert_eq!(one("idelta(http_requests_total[5m])"), 1.0);
 }
 
+/// Upstream's `dropName` in `evalCall` exempts exactly these two: they
+/// return a sample that was already there, like `offset`.
 #[test]
-fn last_over_time_keeps_the_metric_name() {
-    let out = query(
-        "last_over_time(http_requests_total[5m])",
-        RangeQuery::new(0, 0, 30_000),
-    );
-    assert_eq!(
-        out[0].labels().collect::<Vec<_>>(),
-        vec![("__name__", "http_requests_total"), ("pod", "envoy-1")]
-    );
-    assert_eq!(out[0].timestamps(), [0]);
-    assert_eq!(out[0].values(), [1.0]);
+fn first_and_last_over_time_keep_the_metric_name() {
+    for func in ["first_over_time", "last_over_time"] {
+        let out = query(
+            &format!("{func}(http_requests_total[5m])"),
+            RangeQuery::new(0, 0, 30_000),
+        );
+        assert_eq!(
+            out[0].labels().collect::<Vec<_>>(),
+            vec![("__name__", "http_requests_total"), ("pod", "envoy-1")],
+            "{func}"
+        );
+        assert_eq!(out[0].timestamps(), [0], "{func}");
+        // At t=0 the window holds one sample, so first and last agree.
+        assert_eq!(out[0].values(), [1.0], "{func}");
+    }
 }
 
 #[test]
@@ -152,14 +159,19 @@ fn aggregations_compose_over_range_functions() {
 #[test]
 fn what_is_still_unsupported_is_named() {
     let engine = Engine::blocking().unwrap();
-    for (q, what) in [
-        ("rate(http_requests_total[5m:1m])", "a subquery"),
+    for (q, range, what) in [
         (
-            "quantile_over_time(0.5, http_requests_total[5m])",
-            "the quantile_over_time function",
+            "rate(http_requests_total[5m:1m])",
+            RangeQuery::new(0, 0, 30_000),
+            "a subquery",
+        ),
+        (
+            "quantile_over_time(time(), http_requests_total[5m])",
+            RangeQuery::new(0, 30_000, 30_000),
+            "the quantile_over_time function with a scalar argument that changes between steps",
         ),
     ] {
-        match engine.range_query(source().as_ref(), q, &RangeQuery::new(0, 0, 30_000)) {
+        match engine.range_query(source().as_ref(), q, &range) {
             Err(EngineError::Unsupported(f)) => assert_eq!(f, what, "{q}"),
             other => panic!("{q}: {other:?}"),
         }

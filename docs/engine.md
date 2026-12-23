@@ -173,8 +173,9 @@ folds the samples they stand for, for `anchored` and `smoothed` too. A bare rang
 selector with either modifier walks its floats, and fails if a histogram, even a
 stale marker, is in what it reads once overlap is resolved. The histograms of
 the current window stay decoded, as do those of a released batch that a later
-window can reach, and `last_over_time` holds one. A fold charges the work budget
-for the buckets it reads.
+window can reach, and `last_over_time` holds one. `first_over_time` is a fold:
+any sample of its window can become the first of a later one. A fold charges the
+work budget for the buckets it reads.
 
 `histogram_count` and `histogram_sum` over `rate` or `increase` can differ from
 upstream on samples hinted as gauges. Upstream then drops the buckets while it

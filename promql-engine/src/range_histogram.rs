@@ -1,7 +1,7 @@
 //! Range functions over a window that may hold native histograms: the
 //! histogram branches of `extrapolatedRate`, `histogramRate`, `instantValue`,
-//! `funcSumOverTime`, `funcAvgOverTime`, `funcResets` and `funcChanges`, and
-//! `extendedHistogramRate` with what it calls, in Prometheus's
+//! `funcFirstOverTime`, `funcSumOverTime`, `funcAvgOverTime`, `funcResets` and
+//! `funcChanges`, and `extendedHistogramRate` with what it calls, in Prometheus's
 //! `promql/functions.go`, and that of `smoothSeries` in its `promql/engine.go`,
 //! at ccdfcea8.
 //!
@@ -31,7 +31,9 @@ pub(crate) fn evaluate(
     debug_assert_eq!(w.ts.len(), samples.len());
     let func = match fold {
         Fold::Func(func) => func,
-        Fold::PredictLinear { .. } => return Ok(of_floats(fold, w, samples)),
+        Fold::PredictLinear { .. } | Fold::QuantileOverTime(_) => {
+            return Ok(of_floats(fold, w, samples))
+        }
         Fold::Bounded(func, boundary) => return bounded(func, boundary, w, samples),
         Fold::Smooth => return of_one_kind(fold, w, samples, |h| smooth(w, h)),
     };
@@ -52,6 +54,7 @@ pub(crate) fn evaluate(
         Func::Rate => of_one_kind(fold, w, samples, |h| extrapolated_rate(w, h, true, true)),
         Func::Increase => of_one_kind(fold, w, samples, |h| extrapolated_rate(w, h, true, false)),
         Func::Delta => of_one_kind(fold, w, samples, |h| extrapolated_rate(w, h, false, false)),
+        Func::FirstOverTime => Ok(first(w, samples)),
         Func::SumOverTime => of_one_kind(fold, w, samples, sum),
         Func::AvgOverTime => of_one_kind(fold, w, samples, mean),
         Func::MinOverTime
@@ -107,7 +110,7 @@ fn of_floats(fold: Fold, w: &Window, samples: &[(u64, Payload)]) -> Option<Paylo
         vs: &vs,
         ..*w
     };
-    fold.of(&floats).map(Payload::Float)
+    fold.of(&floats, &mut Vec::new()).map(Payload::Float)
 }
 
 /// Nothing if the window holds both kinds, `fold` if it holds floats.
@@ -137,6 +140,16 @@ fn of_one_kind(
         Err(e) if e.is(&HistogramError::IncompatibleSchema) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The oldest sample. Of a float and a histogram at the same time, which are
+/// kept in that order, upstream takes the histogram.
+fn first(w: &Window, samples: &[(u64, Payload)]) -> Option<Payload> {
+    let oldest = w.ts.first()?;
+    let mut tied = w.ts.iter().zip(samples).take_while(|(t, _)| *t == oldest);
+    let histogram = tied.find(|(_, (_, p))| matches!(p, Payload::Histogram(_)));
+    let (_, payload) = histogram.map_or(&samples[0], |(_, sample)| sample);
+    Some(payload.clone())
 }
 
 fn count_pairs(samples: &[(u64, Payload)], differ: impl Fn(&Payload, &Payload) -> bool) -> Payload {
@@ -401,4 +414,29 @@ fn smooth(w: &Window, h: &[&FloatHistogram]) -> Result<Option<FloatHistogram>, H
     }
     let is_gauge = |h: &FloatHistogram| h.counter_reset_hint == CounterResetHint::GaugeType;
     interpolate(w, h, i - 1, at, !(is_gauge(prev) && is_gauge(next))).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_of_a_tie_is_the_histogram() {
+        let float = || (0, Payload::Float(1.0));
+        let histogram = |o| (o, Payload::Histogram(FloatHistogram::default()));
+        for (ts, samples, is_histogram) in [
+            ([10, 10, 20], [float(), histogram(1), histogram(2)], true),
+            ([10, 20, 20], [float(), histogram(1), histogram(2)], false),
+        ] {
+            let w = Window {
+                ts: &ts,
+                vs: &[],
+                range_start: 0,
+                range_end: 20,
+                range_ms: 20,
+            };
+            let got = first(&w, &samples);
+            assert_eq!(matches!(got, Some(Payload::Histogram(_))), is_histogram);
+        }
+    }
 }

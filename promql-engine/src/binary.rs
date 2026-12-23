@@ -1276,10 +1276,10 @@ impl GroupState {
                 .map(|o| o.values[step])
                 .unwrap_or(f64::NAN);
             if let Some(one_value) = one_here.then_some(one_step_val).or(fill_one) {
-                for many in 0..self.many.len() {
-                    if self.many[many].counts[step] > 0 {
-                        if let Some((lhs, rhs)) = pair(self.many[many].values[step], one_value)? {
-                            todo.push((Some(many), lhs, rhs));
+                for (i, many) in self.many.iter().enumerate() {
+                    if many.counts[step] > 0 {
+                        if let Some((lhs, rhs)) = pair(many.values[step], one_value)? {
+                            todo.push((Some(i), lhs, rhs));
                         }
                     }
                 }

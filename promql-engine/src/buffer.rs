@@ -26,7 +26,9 @@
 
 use crate::extended::advance_extended;
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, Answers, Func, RangeOp, Sweep};
+use crate::range::{
+    advance_predict_linear, advance_range, Answers, Func, PureWindowOp, RangeOp, Sweep,
+};
 use crate::selector::{advance_selector, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
@@ -115,6 +117,7 @@ impl Kernel {
                 | Func::Delta
                 | Func::Irate
                 | Func::Idelta
+                | Func::FirstOverTime
                 | Func::SumOverTime
                 | Func::AvgOverTime => HistogramUse::Fold { answers: true },
                 Func::Changes
@@ -125,7 +128,9 @@ impl Kernel {
                 | Func::StdvarOverTime
                 | Func::Deriv => HistogramUse::Fold { answers: false },
             },
-            Kernel::Range(RangeOp::PredictLinear(_)) => HistogramUse::Fold { answers: false },
+            Kernel::Range(RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_)) => {
+                HistogramUse::Fold { answers: false }
+            }
             Kernel::Range(RangeOp::Smooth) => HistogramUse::Fold { answers: true },
             Kernel::Range(RangeOp::Extend(_)) => HistogramUse::Refuse,
         }
@@ -228,6 +233,8 @@ pub(crate) struct WindowBuffer {
     pub(crate) last_t: Option<i64>,
     /// `@` computes one value once, then emits it resumably over the grid.
     pub(crate) pinned_value: Option<Option<f64>>,
+    // Reusable buffer.
+    pub(crate) scratch: Vec<f64>,
 }
 
 impl BufferedSeriesIterator {
@@ -440,6 +447,7 @@ impl WindowBuffer {
             sweep,
             ts: Vec::new(),
             vs: Vec::new(),
+            scratch: Vec::new(),
             base: 0,
             lo: 0,
             hi: 0,
@@ -586,6 +594,7 @@ impl WindowBuffer {
         }
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = 0;
         self.lo = 0;
         self.hi = 0;
@@ -601,6 +610,7 @@ impl WindowBuffer {
     fn heap_size(&self) -> usize {
         self.ts.capacity() * std::mem::size_of::<i64>()
             + self.vs.capacity() * std::mem::size_of::<f64>()
+            + self.scratch.capacity() * std::mem::size_of::<f64>()
             + self.sweep.as_ref().map_or(0, Sweep::heap_size)
     }
 
@@ -620,7 +630,8 @@ impl WindowBuffer {
                 advance_selector(self, context, ts, vs, pick, budget, emit)
             }
             Kernel::Range(RangeOp::Func(func)) => {
-                advance_range(self, context, ts, vs, func, budget, answers)
+                let op = PureWindowOp::Func(func);
+                advance_range(self, context, ts, vs, op, budget, answers)
             }
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
                 let seconds = f64::from_bits(seconds);
@@ -630,6 +641,10 @@ impl WindowBuffer {
                 advance_extended(self, context, ts, vs, op, budget, answers)
             }
             Kernel::Samples => unreachable!("a bare range selector keeps no window"),
+            Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+                let op = PureWindowOp::QuantileOverTime(phi);
+                advance_range(self, context, ts, vs, op, budget, answers)
+            }
         }
     }
 
@@ -679,6 +694,7 @@ impl WindowBuffer {
     fn retire_history(&mut self) {
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = self.hi.max(self.lo);
         self.lo = self.base;
         self.hi = self.base;
@@ -973,7 +989,7 @@ mod tests {
 
     const S: i64 = 1000;
 
-    const FUNCS: [Func; 17] = [
+    const FUNCS: [Func; 18] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -984,6 +1000,7 @@ mod tests {
         Func::MinOverTime,
         Func::MaxOverTime,
         Func::CountOverTime,
+        Func::FirstOverTime,
         Func::LastOverTime,
         Func::PresentOverTime,
         Func::StddevOverTime,
@@ -1156,6 +1173,26 @@ mod tests {
                     Kernel::Samples => {
                         let samples = ts[a..b].iter().copied().zip(vs[a..b].iter().copied());
                         return samples.filter(|(_, v)| !is_stale(*v)).collect();
+                    }
+                    Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+                        let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
+                            .iter()
+                            .copied()
+                            .zip(vs[a..b].iter().copied())
+                            .filter(|(_, v)| !is_stale(*v))
+                            .unzip();
+                        let mut scratch = Vec::new();
+                        crate::range::quantile_over_time(
+                            &crate::range::Window {
+                                ts: &ts,
+                                vs: &vs,
+                                range_start: end - p.window_ms,
+                                range_end: end,
+                                range_ms: p.window_ms,
+                            },
+                            f64::from_bits(phi),
+                            &mut scratch,
+                        )
                     }
                     Kernel::Range(op) => {
                         let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
@@ -1346,7 +1383,10 @@ mod tests {
             for kernel in kernels()
                 .map(kernel)
                 .chain([Kernel::Selector(Pick::Timestamp)])
-                .chain([Kernel::Range(RangeOp::predict_linear(3600.0))])
+                .chain([
+                    Kernel::Range(RangeOp::predict_linear(3600.0)),
+                    Kernel::Range(RangeOp::quantile_over_time(0.5)),
+                ])
             {
                 let expected = fresh(kernel, p, &ts, &vs);
                 for units in [1, 2, 7, 31, 255, 256, 257, 8192] {
@@ -1448,7 +1488,10 @@ mod tests {
         let kernels = FUNCS
             .map(|func| Kernel::Range(RangeOp::Func(func)))
             .into_iter()
-            .chain([Kernel::Range(RangeOp::predict_linear(3600.0))]);
+            .chain([
+                Kernel::Range(RangeOp::predict_linear(3600.0)),
+                Kernel::Range(RangeOp::quantile_over_time(0.5)),
+            ]);
         for kernel in kernels {
             let expected = fresh(kernel, p, &ts, &vs);
             for units in [1, 2, 3, 257] {
