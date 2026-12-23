@@ -43,7 +43,7 @@ use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Float64Type, Int32Type, TimestampMillisecondType,
     UInt32Type, UInt8Type,
 };
-use promql_model::histogram::{CounterResetHint, FloatHistogram, Span};
+use promql_model::histogram::{is_custom_buckets_schema, CounterResetHint, FloatHistogram, Span};
 
 use crate::error::SeriesError;
 use crate::series::{timestamp_type, LIST_ITEM, TIMESTAMP};
@@ -439,6 +439,12 @@ impl<'a> HistogramsReader<'a> {
         }
     }
 
+    /// Whether sample `i` has custom buckets, without decoding it.
+    pub(crate) fn uses_custom_buckets(&self, i: usize) -> bool {
+        let schemas = self.histograms.column(1).as_primitive::<Int32Type>();
+        is_custom_buckets_schema(schemas.value(i))
+    }
+
     /// The heap [`get`](Self::get) takes for sample `i`, without decoding it.
     pub(crate) fn decoded_size(&self, i: usize) -> usize {
         let h = self.histograms;
@@ -523,6 +529,10 @@ pub fn histograms_at(
         .collect()
 }
 
+/// The data of a sample besides its spans, buckets and custom values: a
+/// timestamp, four floats, a schema, a hint and the offsets of five lists.
+pub(crate) const FIXED_SAMPLE_SIZE: usize = 8 + 4 * 8 + 4 + 1 + 5 * 4;
+
 /// How many entries samples add to each child list of a [`HISTOGRAMS`]
 /// column, which Arrow addresses with `i32` offsets.
 #[derive(Debug, Clone, Copy, Default)]
@@ -572,9 +582,7 @@ impl Entries {
 
     /// Bytes of data, without what a growing buffer reserves.
     pub(crate) fn bytes(&self) -> usize {
-        // Per sample: a timestamp, five floats, a schema, a hint and the
-        // offsets of five lists.
-        self.samples * (8 + 5 * 8 + 4 + 1 + 5 * 4)
+        self.samples * FIXED_SAMPLE_SIZE
             + (self.positive_spans + self.negative_spans) * std::mem::size_of::<Span>()
             + (self.positive_buckets + self.negative_buckets + self.custom_values) * 8
     }
@@ -618,6 +626,19 @@ mod tests {
         assert!(!half.plus(half).addressable());
     }
     use crate::selector::{is_stale, STALE_NAN_BITS};
+
+    #[test]
+    fn a_sample_without_buckets_takes_its_fixed_size() {
+        let size = |samples: usize| {
+            let mut built = HistogramsBuilder::default();
+            for _ in 0..samples {
+                built.push(0, &FloatHistogram::default());
+            }
+            built.finish_row();
+            built.finish().to_data().get_slice_memory_size().unwrap()
+        };
+        assert_eq!(size(9) - size(1), 8 * FIXED_SAMPLE_SIZE);
+    }
 
     fn exponential() -> FloatHistogram {
         FloatHistogram {

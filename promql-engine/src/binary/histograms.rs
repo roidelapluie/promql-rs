@@ -16,7 +16,8 @@ use promql_model::histogram::{CounterResetHint, FloatHistogram, HistogramError};
 use super::*;
 use crate::error::SeriesError;
 use crate::histogram::{
-    histograms_type, Entries, HistogramsBuilder, HistogramsReader, Payload, HISTOGRAMS,
+    histograms_type, Entries, HistogramsBuilder, HistogramsReader, Payload, FIXED_SAMPLE_SIZE,
+    HISTOGRAMS,
 };
 
 pub const NAME: &str = "promql_binary_histograms";
@@ -232,6 +233,10 @@ struct OneSide {
     to_floats: bool,
     /// The same for a histogram there.
     to_histograms: bool,
+    /// Whether an exponential histogram and one with custom buckets are no
+    /// match. For `==` they are one it filters out, which takes a place among
+    /// the answers until then, as any two that differ do.
+    of_one_kind: bool,
 }
 
 impl OneSide {
@@ -255,7 +260,14 @@ impl OneSide {
             side,
             to_floats,
             to_histograms,
+            of_one_kind: matches!(op, Op::Add | Op::Sub),
         })
+    }
+
+    /// Where the histogram `i` counts: with those it has an answer with.
+    fn step(&self, histograms: &HistogramsReader<'_>, i: usize) -> (i64, bool) {
+        let custom = self.of_one_kind && histograms.uses_custom_buckets(i);
+        (histograms.timestamps()[i], custom)
     }
 
     /// Visit the steps where `row` of the "many" side has a sample whose answer
@@ -265,18 +277,17 @@ impl OneSide {
         samples: &ListArray,
         histograms: &HistogramsReader<'_>,
         row: usize,
-        visit: impl FnMut(i64),
+        visit: impl FnMut((i64, bool)),
     ) {
         let floats = self.to_floats.then(|| {
             let (ts, _) = series::sample_slices(samples.values().as_struct());
             let at = samples.value_offsets();
             &ts[at[row] as usize..at[row + 1] as usize]
         });
-        let histograms = self
-            .to_histograms
-            .then(|| &histograms.timestamps()[histograms.row(row)]);
-        let steps = floats.into_iter().chain(histograms).flatten();
-        steps.copied().for_each(visit);
+        let floats = floats.into_iter().flatten().map(|t| (*t, false));
+        let rows = self.to_histograms.then(|| histograms.row(row));
+        let steps = rows.into_iter().flatten().map(|i| self.step(histograms, i));
+        floats.chain(steps).for_each(visit);
     }
 }
 
@@ -285,8 +296,10 @@ impl OneSide {
 struct Step {
     /// The decoded size of the "one" side's histogram.
     one: usize,
+    /// How many of those there are. More than one fails the query later.
+    ones: u32,
     /// How many samples of the "many" side it answers.
-    many: usize,
+    many: u32,
 }
 
 /// What the answers of a group take beyond its rows. They are held decoded and
@@ -294,26 +307,35 @@ struct Step {
 /// the rows.
 #[derive(Default)]
 struct Spread {
-    steps: HashMap<i64, Step>,
+    /// By [`OneSide::step`].
+    steps: HashMap<(i64, bool), Step>,
     size: usize,
+    /// How many answers hold a histogram of the "one" side.
+    answers: usize,
 }
 
 impl Spread {
-    fn many(&mut self, t: i64) {
-        let step = self.steps.entry(t).or_default();
+    fn many(&mut self, at: (i64, bool)) {
+        let step = self.steps.entry(at).or_default();
         step.many += 1;
         self.size += 2 * step.one;
+        self.answers += step.ones as usize;
     }
 
-    fn one(&mut self, t: i64, size: usize) {
-        let step = self.steps.entry(t).or_default();
+    fn one(&mut self, at: (i64, bool), size: usize) {
+        let step = self.steps.entry(at).or_default();
         step.one += size;
-        self.size += 2 * size * step.many;
+        step.ones += 1;
+        self.size += 2 * size * step.many as usize;
+        self.answers += step.many as usize;
     }
 
-    /// With the steps themselves.
+    /// With the steps themselves, and what an answer takes in Arrow buffers
+    /// however few buckets it has.
     fn charge(&self) -> usize {
-        self.size + self.steps.capacity() * std::mem::size_of::<(i64, Step)>()
+        self.size
+            + self.answers * FIXED_SAMPLE_SIZE
+            + self.steps.capacity() * std::mem::size_of::<((i64, bool), Step)>()
     }
 }
 
@@ -333,7 +355,12 @@ struct Groups {
     free: Vec<u32>,
     /// Of the batches and of the lists in `groups`.
     bytes: usize,
-    /// The most rows a group has had, for the lanes it will need.
+    /// What evaluating each group allocates and frees again before the next:
+    /// its lanes, a [`Held`] for every sample, and the answers `spreads` count
+    /// before they go to Arrow buffers. How many other answers there will be is
+    /// not known here.
+    needs: Vec<usize>,
+    /// The largest of `needs`.
     widest: usize,
 }
 
@@ -349,6 +376,7 @@ impl Groups {
             batches: Vec::new(),
             free: Vec::new(),
             bytes: 0,
+            needs: Vec::new(),
             widest: 0,
         }
     }
@@ -358,6 +386,13 @@ impl Groups {
             self.spreads.resize_with(self.groups.len(), Spread::default);
             let gone = emit_to.take_needed(&mut self.spreads);
             self.spread -= gone.iter().map(Spread::charge).sum::<usize>();
+        }
+        self.needs.resize(self.groups.len(), 0);
+        let gone = emit_to.take_needed(&mut self.needs);
+        // Taking from the front moves the groups that stay, so looking at each
+        // of them costs no more than that.
+        if gone.iter().max() == Some(&self.widest) {
+            self.widest = self.needs.iter().max().copied().unwrap_or(0);
         }
         emit_to.take_needed(&mut self.groups)
     }
@@ -369,7 +404,6 @@ impl Groups {
         group_of: impl Iterator<Item = (usize, usize)>,
     ) -> Result<()> {
         let samples = rows.column(2).as_list::<i32>();
-        let histograms = rows.column(3).as_list::<i32>();
         let batch = match self.free.last() {
             Some(slot) => *slot,
             None => u32::try_from(self.batches.len()).map_err(|_| too_large())?,
@@ -377,30 +411,37 @@ impl Groups {
         if self.one_side.is_some() {
             self.spreads.resize_with(self.groups.len(), Spread::default);
         }
+        self.needs.resize(self.groups.len(), 0);
+        let lane = self.config.grid.len() * (std::mem::size_of::<f64>() + 1);
         let sides = rows.column(0).as_boolean();
         let reader = HistogramsReader::try_new(rows.column(3)).map_err(external)?;
         let mut kept: Vec<u32> = Vec::new();
         for (row, group) in group_of {
-            if samples.value_length(row) == 0 && histograms.value_length(row) == 0 {
+            let held = samples.value_length(row) as usize + reader.row(row).len();
+            if held == 0 {
                 continue;
             }
+            let mut need = lane + held * std::mem::size_of::<Held>();
             if let Some(one_side) = &self.one_side {
                 let spread = &mut self.spreads[group];
                 self.spread -= spread.charge();
+                let answers = spread.answers;
                 if (if sides.value(row) { RHS } else { LHS }) == one_side.side {
                     for i in reader.row(row) {
-                        spread.one(reader.timestamps()[i], reader.decoded_size(i));
+                        spread.one(one_side.step(&reader, i), reader.decoded_size(i));
                     }
                 } else {
-                    one_side.answered(samples, &reader, row, |t| spread.many(t));
+                    one_side.answered(samples, &reader, row, |at| spread.many(at));
                 }
                 self.spread += spread.charge();
+                need += (spread.answers - answers) * std::mem::size_of::<Option<Payload>>();
             }
             let to = &mut self.groups[group];
             let before = to.capacity();
             to.push((batch, kept.len() as u32));
             self.bytes += (to.capacity() - before) * std::mem::size_of::<(u32, u32)>();
-            self.widest = self.widest.max(to.len());
+            self.needs[group] += need;
+            self.widest = self.widest.max(self.needs[group]);
             kept.push(row as u32);
         }
         if kept.is_empty() {
@@ -445,7 +486,6 @@ impl Groups {
         if self.groups.is_empty() {
             self.batches.clear();
             self.free.clear();
-            self.widest = 0;
         }
     }
 
@@ -601,7 +641,13 @@ impl Output {
         batches: &[Option<Rows>],
         rows: &[(u32, u32)],
     ) -> Result<()> {
-        let mut held = Vec::new();
+        let samples = |&(batch, row): &(u32, u32)| {
+            let (of, row) = (batches[batch as usize].as_ref(), row as usize);
+            let of = of.expect("a group refers to it");
+            (of.offsets[row + 1] - of.offsets[row]) as usize + of.histograms.row(row).len()
+        };
+        // With the two fills.
+        let mut held = Vec::with_capacity(2 + rows.iter().map(samples).sum::<usize>());
         let mut config = config.clone();
         for fill in [&mut config.matching.fill_lhs, &mut config.matching.fill_rhs] {
             if let Some(v) = fill {
@@ -776,21 +822,23 @@ impl GroupsAccumulator for Groups {
         let rows = values[0].len();
         let each: Vec<usize> = (0..rows).collect();
         let mut groups = Groups::new(self.config.clone());
+        // Nobody asks for the size of these.
+        groups.one_side = None;
         groups.update_batch(values, &each, filter, rows)?;
         groups.state(EmitTo::All)
     }
 
-    /// With what evaluating allocates: the lanes of the widest group, and the
+    /// With what evaluating allocates: the needs of the widest group, and the
     /// histograms one side spreads over the other.
     fn size(&self) -> usize {
-        let lane = self.config.grid.len() * (std::mem::size_of::<f64>() + 1);
         std::mem::size_of::<Self>()
             + self.groups.capacity() * std::mem::size_of::<Vec<(u32, u32)>>()
             + self.batches.capacity() * std::mem::size_of::<Option<Batch>>()
             + self.spreads.capacity() * std::mem::size_of::<Spread>()
             + self.bytes
             + self.spread
-            + self.widest.saturating_mul(lane)
+            + self.needs.capacity() * std::mem::size_of::<usize>()
+            + self.widest
     }
 }
 
@@ -1016,6 +1064,148 @@ mod tests {
             assert_eq!(charged(sides, &[30, 90]), 0);
             assert_eq!(charged(sides, &[0, 30, 60]), 2 * 2 * 100 * 8);
         }
+    }
+
+    /// One histogram on the right over floats on the left, a sample each at
+    /// `steps`, in the given group.
+    fn multiply(held: &mut Groups, group: usize, buckets: usize, many: usize, steps: [&[i64]; 2]) {
+        let mut histograms = HistogramsBuilder::default();
+        for t in steps[RHS] {
+            histograms.push(
+                *t,
+                &FloatHistogram {
+                    positive_spans: (buckets > 0)
+                        .then_some(promql_model::histogram::Span {
+                            offset: 0,
+                            length: buckets as u32,
+                        })
+                        .into_iter()
+                        .collect(),
+                    positive_buckets: vec![1.0; buckets],
+                    ..Default::default()
+                },
+            );
+        }
+        histograms.finish_row();
+        (0..many).for_each(|_| histograms.finish_row());
+        let ts = steps[LHS].repeat(many);
+        let lengths = std::iter::once(0).chain(std::iter::repeat_n(steps[LHS].len(), many));
+        let samples = StructArray::new(
+            series::sample_fields(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(ts.clone())),
+                Arc::new(Float64Array::from(vec![1.0; ts.len()])),
+            ],
+            None,
+        );
+        let sides = std::iter::once((RHS, 0.0)).chain(std::iter::repeat_n((LHS, 0.0), many));
+        let mut values = input(&sides.collect::<Vec<_>>());
+        values[0] = Arc::new(ListArray::new(
+            series::sample_item(),
+            OffsetBuffer::from_lengths(lengths),
+            Arc::new(samples),
+            None,
+        ));
+        let DataType::Struct(fields) = values[2].data_type().clone() else {
+            unreachable!()
+        };
+        let pods = StringViewArray::from_iter_values((0..=many).map(|i| format!("pod {i}")));
+        values[2] = Arc::new(StructArray::new(fields, vec![Arc::new(pods)], None));
+        values[9] = Arc::new(histograms.finish());
+        let groups = held.groups.len().max(group + 1);
+        held.update_batch(&values, &vec![group; many + 1], None, groups)
+            .unwrap();
+    }
+
+    fn multiplied() -> Groups {
+        let mut held = groups(Op::Mul);
+        held.config.matching = Matching {
+            on: true,
+            card: Card::ManyToOne,
+            ..Matching::default()
+        };
+        held.config.grid = Grid::new(NAME, 0, 9_000, 1_000).unwrap();
+        held.one_side = OneSide::new(Op::Mul, false, &Card::ManyToOne);
+        held
+    }
+
+    /// Without buckets an answer still takes a decoded histogram and its row
+    /// in the Arrow columns. The first exist for one group at a time.
+    #[test]
+    fn an_answer_is_charged_without_any_buckets() {
+        const MANY: usize = 100;
+        let steps: Vec<i64> = (0..5).map(|step| step * 1_000).collect();
+        let later: Vec<i64> = (5..10).map(|step| step * 1_000).collect();
+        let pairs = MANY * steps.len();
+        let mut held = multiplied();
+        multiply(&mut held, 0, 0, MANY, [&steps, &steps]);
+        let decoded = pairs * std::mem::size_of::<Option<Payload>>();
+        let (spread, widest, size) = (held.spread, held.widest, held.size());
+        assert!(size > held.bytes + decoded + pairs * FIXED_SAMPLE_SIZE);
+
+        multiply(&mut held, 1, 0, MANY, [&steps, &steps]);
+        assert_eq!((held.spread, held.widest), (2 * spread, widest));
+        let out = held.evaluate(EmitTo::All).unwrap();
+        assert_eq!(counts(&out, 0).len(), pairs);
+
+        // As many samples, and no answer.
+        multiply(&mut held, 0, 0, MANY, [&steps, &later]);
+        assert_eq!((held.spreads[0].answers, held.spreads[0].size), (0, 0));
+        assert_eq!(held.widest, widest - decoded);
+        let out = held.evaluate(EmitTo::All).unwrap();
+        assert!(counts(&out, 0).is_empty());
+    }
+
+    /// An exponential histogram and one with custom buckets are no match for
+    /// `+` and `-`, and not charged as one. A comparison does pair them.
+    #[test]
+    fn a_pair_that_is_no_match_is_not_charged() {
+        let histogram = |custom: bool| FloatHistogram {
+            schema: if custom { -53 } else { 0 },
+            count: 1.0,
+            ..Default::default()
+        };
+        for (op, mixed) in [(Op::Add, 0), (Op::Sub, 0), (Op::Eql, 2), (Op::Neq, 2)] {
+            for one in [false, true] {
+                // The "one" side first, then as many of both kinds.
+                let kinds = [one, false, false, true, true];
+                let mut histograms = HistogramsBuilder::default();
+                for custom in kinds {
+                    histograms.push(0, &histogram(custom));
+                    histograms.finish_row();
+                }
+                let sides = [LHS, RHS, RHS, RHS, RHS];
+                let mut values = input(&sides.map(|side| (side, 0.0)));
+                values[9] = Arc::new(histograms.finish());
+                let mut held = groups(op);
+                held.one_side = OneSide::new(op, false, &Card::OneToMany);
+                held.update_batch(&values, &[0; 5], None, 1).unwrap();
+                assert_eq!(held.spreads[0].answers, 2 + mixed, "{op:?} {one}");
+            }
+        }
+    }
+
+    /// The lanes of a wide group are not charged once it is gone, though
+    /// others stay.
+    #[test]
+    fn the_needs_of_a_group_go_with_it() {
+        let mut held = multiplied();
+        multiply(&mut held, 1, 8, 3, [&[0], &[0]]);
+        let narrow = held.widest;
+        multiply(&mut held, 0, 8, 100, [&[0], &[0]]);
+        assert!(held.widest > 10 * narrow);
+        held.evaluate(EmitTo::First(1)).unwrap();
+        assert_eq!(
+            (held.widest, held.needs.as_slice()),
+            (narrow, &[narrow][..])
+        );
+        // And a narrow one going leaves the charge of the wide one.
+        multiply(&mut held, 1, 8, 100, [&[0], &[0]]);
+        let wide = held.widest;
+        held.state(EmitTo::First(1)).unwrap();
+        assert_eq!(held.widest, wide);
+        held.state(EmitTo::All).unwrap();
+        assert_eq!(held.widest, 0);
     }
 
     /// A row takes nothing else of its batch along.
