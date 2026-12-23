@@ -253,47 +253,63 @@ impl OneSide {
         })
     }
 
-    /// What `row` of the "many" side makes of `one`, the steps of histograms
-    /// and their decoded sizes, in order. The answers are held decoded and then
-    /// again in Arrow buffers. The buckets of the "many" side are charged with
-    /// the rows.
-    fn spread(&self, rows: &StructArray, row: usize, one: &[(i64, usize)]) -> Result<usize> {
-        if one.is_empty() {
-            return Ok(0);
-        }
-        let mut size = 0;
-        let mut add = |steps: &[i64]| {
-            let mut next = steps
-                .first()
-                .map_or(0, |t| one.partition_point(|o| o.0 < *t));
-            for t in steps {
-                while one.get(next).is_some_and(|o| o.0 < *t) {
-                    next += 1;
-                }
-                let here = one[next..].iter().take_while(|o| o.0 == *t);
-                size += here.map(|o| 2 * o.1).sum::<usize>();
-            }
-        };
-        if self.to_floats {
-            let samples = rows.column(2).as_list::<i32>();
+    /// Visit the steps where `row` of the "many" side has a sample whose answer
+    /// holds the other side's histogram.
+    fn answered(
+        &self,
+        samples: &ListArray,
+        histograms: &HistogramsReader<'_>,
+        row: usize,
+        visit: impl FnMut(i64),
+    ) {
+        let floats = self.to_floats.then(|| {
             let (ts, _) = series::sample_slices(samples.values().as_struct());
             let at = samples.value_offsets();
-            add(&ts[at[row] as usize..at[row + 1] as usize]);
-        }
-        if self.to_histograms {
-            let reader = HistogramsReader::try_new(rows.column(3)).map_err(external)?;
-            add(&reader.timestamps()[reader.row(row)]);
-        }
-        Ok(size)
+            &ts[at[row] as usize..at[row + 1] as usize]
+        });
+        let histograms = self
+            .to_histograms
+            .then(|| &histograms.timestamps()[histograms.row(row)]);
+        let steps = floats.into_iter().chain(histograms).flatten();
+        steps.copied().for_each(visit);
     }
 }
 
-/// What the answers of a group take beyond its rows.
+/// The samples of a group at one step.
+#[derive(Default)]
+struct Step {
+    /// The decoded size of the "one" side's histogram.
+    one: usize,
+    /// How many samples of the "many" side it answers.
+    many: usize,
+}
+
+/// What the answers of a group take beyond its rows. They are held decoded and
+/// then again in Arrow buffers. The buckets of the "many" side are charged with
+/// the rows.
 #[derive(Default)]
 struct Spread {
-    /// The histograms of the "one" side: their step and decoded size.
-    one: Vec<(i64, usize)>,
+    steps: HashMap<i64, Step>,
     size: usize,
+}
+
+impl Spread {
+    fn many(&mut self, t: i64) {
+        let step = self.steps.entry(t).or_default();
+        step.many += 1;
+        self.size += 2 * step.one;
+    }
+
+    fn one(&mut self, t: i64, size: usize) {
+        let step = self.steps.entry(t).or_default();
+        step.one += size;
+        self.size += 2 * size * step.many;
+    }
+
+    /// With the steps themselves.
+    fn charge(&self) -> usize {
+        self.size + self.steps.capacity() * std::mem::size_of::<(i64, Step)>()
+    }
 }
 
 struct Groups {
@@ -304,7 +320,7 @@ struct Groups {
     /// Of each group; empty without a `one_side`, when the answers are no
     /// larger than the rows.
     spreads: Vec<Spread>,
-    /// The sizes of all `spreads`.
+    /// The charges of all `spreads`.
     spread: usize,
     /// `None` once no group refers to it.
     batches: Vec<Option<Batch>>,
@@ -336,7 +352,7 @@ impl Groups {
         if !self.spreads.is_empty() {
             self.spreads.resize_with(self.groups.len(), Spread::default);
             let gone = emit_to.take_needed(&mut self.spreads);
-            self.spread -= gone.iter().map(|spread| spread.size).sum::<usize>();
+            self.spread -= gone.iter().map(Spread::charge).sum::<usize>();
         }
         emit_to.take_needed(&mut self.groups)
     }
@@ -365,35 +381,15 @@ impl Groups {
             }
             if let Some(one_side) = &self.one_side {
                 let spread = &mut self.spreads[group];
-                let more = if (if sides.value(row) { RHS } else { LHS }) != one_side.side {
-                    one_side.spread(rows, row, &spread.one)?
-                } else {
-                    let at = reader.row(row);
-                    let sizes = at.clone().map(|i| reader.decoded_size(i));
-                    let steps = reader.timestamps()[at].iter().copied();
-                    let new: Vec<_> = steps.zip(sizes).collect();
-                    let mut more = new.len() * std::mem::size_of::<(i64, usize)>();
-                    if !new.is_empty() {
-                        // The rows that came before it.
-                        for &(from, held) in &self.groups[group] {
-                            let (rows, held) = if from == batch {
-                                (rows, kept[held as usize] as usize)
-                            } else {
-                                let batch = self.batches[from as usize].as_ref();
-                                (&batch.expect("a group refers to it").rows, held as usize)
-                            };
-                            let side = rows.column(0).as_boolean().value(held);
-                            if (if side { RHS } else { LHS }) != one_side.side {
-                                more += one_side.spread(rows, held, &new)?;
-                            }
-                        }
-                        spread.one.extend(new);
-                        spread.one.sort_unstable();
+                self.spread -= spread.charge();
+                if (if sides.value(row) { RHS } else { LHS }) == one_side.side {
+                    for i in reader.row(row) {
+                        spread.one(reader.timestamps()[i], reader.decoded_size(i));
                     }
-                    more
-                };
-                spread.size += more;
-                self.spread += more;
+                } else {
+                    one_side.answered(samples, &reader, row, |t| spread.many(t));
+                }
+                self.spread += spread.charge();
             }
             let to = &mut self.groups[group];
             let before = to.capacity();
@@ -994,7 +990,8 @@ mod tests {
                 values[9] = Arc::new(histograms.finish());
                 held.update_batch(&values, &[0], None, 1).unwrap();
             }
-            held.spread - 2 * std::mem::size_of::<(i64, usize)>()
+            assert_eq!(held.spread, held.spreads[0].charge());
+            held.spreads[0].size
         };
         for sides in [[true, false], [false, true]] {
             assert_eq!(charged(sides, &[30, 90]), 0);

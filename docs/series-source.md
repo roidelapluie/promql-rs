@@ -138,9 +138,10 @@ the column. Selectors and the operators that
 [handle histograms](engine.md#non-goals) read it. Planning any other operator
 over such a selection fails rather than answering from the floats alone. A
 source may decide on the column from metadata, before it reads a sample, and
-then declare one that turns out empty. An answer is then the same, on the slower
-histogram path, but the schema alone decides what can be planned: an operator
-without histogram support refuses the selection.
+then declare one that turns out empty. The schema alone then decides how the
+query runs: on the slower histogram path, with an operator that lacks histogram
+support refusing the selection, and `label_replace` and `label_join` failing at
+once on series they give one label set, which `count` over floats alone counts.
 
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the
