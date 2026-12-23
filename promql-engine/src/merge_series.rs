@@ -128,6 +128,8 @@ struct Groups {
     groups: Vec<Vec<Row>>,
     /// `None` once no group refers to it.
     batches: Vec<Option<Batch>>,
+    /// The empty places in `batches`.
+    free: Vec<u32>,
     /// Of the batches and of the lists in `groups`.
     bytes: usize,
 }
@@ -151,18 +153,20 @@ impl Groups {
     fn release(&mut self, groups: &[Vec<Row>]) {
         for rows in groups {
             self.bytes -= rows.capacity() * std::mem::size_of::<Row>();
-            for (batch, _) in rows {
-                let held = &mut self.batches[*batch as usize];
+            for (slot, _) in rows {
+                let held = &mut self.batches[*slot as usize];
                 let batch = held.as_mut().expect("a group refers to it");
                 batch.live -= 1;
                 if batch.live == 0 {
                     self.bytes -= batch.bytes;
                     *held = None;
+                    self.free.push(*slot);
                 }
             }
         }
         if self.groups.is_empty() {
             self.batches.clear();
+            self.free.clear();
         }
     }
 
@@ -279,7 +283,10 @@ impl GroupsAccumulator for Groups {
     ) -> Result<()> {
         self.groups.resize_with(total_num_groups, Vec::new);
         let lists = [0, 1].map(|column| values[column].as_list::<i32>());
-        let batch = u32::try_from(self.batches.len()).map_err(|_| too_large())?;
+        let batch = match self.free.last() {
+            Some(slot) => *slot,
+            None => u32::try_from(self.batches.len()).map_err(|_| too_large())?,
+        };
         let mut kept = Vec::with_capacity(group_indices.len());
         for (row, &group) in group_indices.iter().enumerate() {
             let filtered = filter.is_some_and(|f| f.is_null(row) || !f.value(row));
@@ -303,11 +310,15 @@ impl GroupsAccumulator for Groups {
         ];
         let bytes = columns.iter().map(|c| c.get_array_memory_size()).sum();
         self.bytes += bytes;
-        self.batches.push(Some(Batch {
+        let new = Some(Batch {
             columns,
             bytes,
             live,
-        }));
+        });
+        match self.free.pop() {
+            Some(slot) => self.batches[slot as usize] = new,
+            None => self.batches.push(new),
+        }
         Ok(())
     }
 
@@ -349,6 +360,7 @@ impl GroupsAccumulator for Groups {
             + self.bytes
             + self.groups.capacity() * std::mem::size_of::<Vec<Row>>()
             + self.batches.capacity() * std::mem::size_of::<Option<Batch>>()
+            + self.free.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -402,6 +414,23 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// One block after the other, each there before the last one is gone.
+    #[test]
+    fn a_released_batch_leaves_its_place() {
+        let mut groups = Groups::default();
+        groups
+            .update_batch(&columns(&[(&[0], &[])]), &[0], None, 1)
+            .unwrap();
+        for t in 1..10 {
+            groups
+                .update_batch(&columns(&[(&[t], &[])]), &[1], None, 2)
+                .unwrap();
+            let out = groups.state(EmitTo::First(1)).unwrap();
+            assert_eq!(read(&out), [(vec![t - 1], vec![])]);
+        }
+        assert_eq!(groups.batches.len(), 2);
     }
 
     #[test]

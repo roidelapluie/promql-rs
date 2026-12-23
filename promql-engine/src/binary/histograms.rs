@@ -219,35 +219,97 @@ struct Batch {
     live: usize,
 }
 
-/// What `group_left` or `group_right` makes of a group: every sample of the
-/// "many" side is answered with a histogram as wide as the "one" side's.
-#[derive(Default)]
-struct Spread {
-    /// Samples on the "many" side.
-    many: usize,
-    /// The widest histogram on the "one" side, decoded.
-    one: usize,
+/// The "one" side of `group_left` or `group_right`, whose histograms go to as
+/// many answers as there are samples of the "many" side at their step.
+struct OneSide {
+    side: usize,
+    /// Whether its histogram is in the answer to a float on the "many" side.
+    to_floats: bool,
+    /// The same for a histogram there.
+    to_histograms: bool,
 }
 
-impl Spread {
-    /// The answers are held decoded and then again in Arrow buffers. The
-    /// buckets of the "many" side are charged with the rows.
-    fn size(&self) -> usize {
-        self.many.saturating_mul(self.one).saturating_mul(2)
+impl OneSide {
+    /// `None` where no histogram is in several answers. A set operator returns
+    /// the samples it was given.
+    fn new(op: Op, return_bool: bool, card: &Card) -> Option<Self> {
+        let side = match card {
+            Card::OneToOne => return None,
+            Card::ManyToOne => RHS,
+            Card::OneToMany => LHS,
+        };
+        let (to_floats, to_histograms) = match op {
+            Op::Add | Op::Sub => (false, true),
+            Op::Mul => (true, false),
+            Op::Div => (side == LHS, false),
+            // An upper bound: which ones are equal is not known yet.
+            Op::Eql | Op::Neq => (false, side == LHS && !return_bool),
+            _ => (false, false),
+        };
+        (to_floats || to_histograms).then_some(Self {
+            side,
+            to_floats,
+            to_histograms,
+        })
     }
+
+    /// What `row` of the "many" side makes of `one`, the steps of histograms
+    /// and their decoded sizes, in order. The answers are held decoded and then
+    /// again in Arrow buffers. The buckets of the "many" side are charged with
+    /// the rows.
+    fn spread(&self, rows: &StructArray, row: usize, one: &[(i64, usize)]) -> Result<usize> {
+        if one.is_empty() {
+            return Ok(0);
+        }
+        let mut size = 0;
+        let mut add = |steps: &[i64]| {
+            let mut next = steps
+                .first()
+                .map_or(0, |t| one.partition_point(|o| o.0 < *t));
+            for t in steps {
+                while one.get(next).is_some_and(|o| o.0 < *t) {
+                    next += 1;
+                }
+                let here = one[next..].iter().take_while(|o| o.0 == *t);
+                size += here.map(|o| 2 * o.1).sum::<usize>();
+            }
+        };
+        if self.to_floats {
+            let samples = rows.column(2).as_list::<i32>();
+            let (ts, _) = series::sample_slices(samples.values().as_struct());
+            let at = samples.value_offsets();
+            add(&ts[at[row] as usize..at[row + 1] as usize]);
+        }
+        if self.to_histograms {
+            let reader = HistogramsReader::try_new(rows.column(3)).map_err(external)?;
+            add(&reader.timestamps()[reader.row(row)]);
+        }
+        Ok(size)
+    }
+}
+
+/// What the answers of a group take beyond its rows.
+#[derive(Default)]
+struct Spread {
+    /// The histograms of the "one" side: their step and decoded size.
+    one: Vec<(i64, usize)>,
+    size: usize,
 }
 
 struct Groups {
     config: BinaryConfig,
+    one_side: Option<OneSide>,
     /// The batch and the row in it.
     groups: Vec<Vec<(u32, u32)>>,
-    /// Of each group; empty where the matching is one to one, whose answers
-    /// are no larger than the rows.
+    /// Of each group; empty without a `one_side`, when the answers are no
+    /// larger than the rows.
     spreads: Vec<Spread>,
-    /// Of all `spreads`.
+    /// The sizes of all `spreads`.
     spread: usize,
     /// `None` once no group refers to it.
     batches: Vec<Option<Batch>>,
+    /// The empty places in `batches`.
+    free: Vec<u32>,
     /// Of the batches and of the lists in `groups`.
     bytes: usize,
     /// The most rows a group has had, for the lanes it will need.
@@ -256,25 +318,17 @@ struct Groups {
 
 impl Groups {
     fn new(config: BinaryConfig) -> Self {
+        let one_side = OneSide::new(config.op, config.return_bool, &config.matching.card);
         Self {
             config,
+            one_side,
             groups: Vec::new(),
             spreads: Vec::new(),
             spread: 0,
             batches: Vec::new(),
+            free: Vec::new(),
             bytes: 0,
             widest: 0,
-        }
-    }
-
-    /// The side the "one" of the matching is on, if its histograms go to many
-    /// answers. A set operator returns the samples it was given.
-    fn one_side(&self) -> Option<usize> {
-        match self.config.matching.card {
-            _ if self.config.op.is_set() => None,
-            Card::OneToOne => None,
-            Card::ManyToOne => Some(RHS),
-            Card::OneToMany => Some(LHS),
         }
     }
 
@@ -282,7 +336,7 @@ impl Groups {
         if !self.spreads.is_empty() {
             self.spreads.resize_with(self.groups.len(), Spread::default);
             let gone = emit_to.take_needed(&mut self.spreads);
-            self.spread -= gone.iter().map(Spread::size).sum::<usize>();
+            self.spread -= gone.iter().map(|spread| spread.size).sum::<usize>();
         }
         emit_to.take_needed(&mut self.groups)
     }
@@ -295,29 +349,51 @@ impl Groups {
     ) -> Result<()> {
         let samples = rows.column(2).as_list::<i32>();
         let histograms = rows.column(3).as_list::<i32>();
-        let batch = u32::try_from(self.batches.len()).map_err(|_| too_large())?;
-        let one = self.one_side();
-        if one.is_some() {
+        let batch = match self.free.last() {
+            Some(slot) => *slot,
+            None => u32::try_from(self.batches.len()).map_err(|_| too_large())?,
+        };
+        if self.one_side.is_some() {
             self.spreads.resize_with(self.groups.len(), Spread::default);
         }
         let sides = rows.column(0).as_boolean();
         let reader = HistogramsReader::try_new(rows.column(3)).map_err(external)?;
-        let mut kept = Vec::new();
+        let mut kept: Vec<u32> = Vec::new();
         for (row, group) in group_of {
             if samples.value_length(row) == 0 && histograms.value_length(row) == 0 {
                 continue;
             }
-            if let Some(one) = one {
+            if let Some(one_side) = &self.one_side {
                 let spread = &mut self.spreads[group];
-                self.spread -= spread.size();
-                if (if sides.value(row) { RHS } else { LHS }) == one {
-                    let widest = reader.row(row).map(|at| reader.decoded_size(at)).max();
-                    spread.one = spread.one.max(widest.unwrap_or(0));
+                let more = if (if sides.value(row) { RHS } else { LHS }) != one_side.side {
+                    one_side.spread(rows, row, &spread.one)?
                 } else {
-                    let len = samples.value_length(row) + histograms.value_length(row);
-                    spread.many += len as usize;
-                }
-                self.spread += spread.size();
+                    let at = reader.row(row);
+                    let sizes = at.clone().map(|i| reader.decoded_size(i));
+                    let steps = reader.timestamps()[at].iter().copied();
+                    let new: Vec<_> = steps.zip(sizes).collect();
+                    let mut more = new.len() * std::mem::size_of::<(i64, usize)>();
+                    if !new.is_empty() {
+                        // The rows that came before it.
+                        for &(from, held) in &self.groups[group] {
+                            let (rows, held) = if from == batch {
+                                (rows, kept[held as usize] as usize)
+                            } else {
+                                let batch = self.batches[from as usize].as_ref();
+                                (&batch.expect("a group refers to it").rows, held as usize)
+                            };
+                            let side = rows.column(0).as_boolean().value(held);
+                            if (if side { RHS } else { LHS }) != one_side.side {
+                                more += one_side.spread(rows, held, &new)?;
+                            }
+                        }
+                        spread.one.extend(new);
+                        spread.one.sort_unstable();
+                    }
+                    more
+                };
+                spread.size += more;
+                self.spread += more;
             }
             let to = &mut self.groups[group];
             let before = to.capacity();
@@ -342,7 +418,11 @@ impl Groups {
         let rows = StructArray::new(row_fields(&self.config.schema), columns, None);
         let bytes = rows.get_array_memory_size();
         self.bytes += bytes;
-        self.batches.push(Some(Batch { rows, bytes, live }));
+        let new = Some(Batch { rows, bytes, live });
+        match self.free.pop() {
+            Some(slot) => self.batches[slot as usize] = new,
+            None => self.batches.push(new),
+        }
         Ok(())
     }
 
@@ -350,18 +430,20 @@ impl Groups {
     fn release(&mut self, groups: &[Vec<(u32, u32)>]) {
         for rows in groups {
             self.bytes -= rows.capacity() * std::mem::size_of::<(u32, u32)>();
-            for (batch, _) in rows {
-                let held = &mut self.batches[*batch as usize];
+            for (slot, _) in rows {
+                let held = &mut self.batches[*slot as usize];
                 let batch = held.as_mut().expect("a group refers to it");
                 batch.live -= 1;
                 if batch.live == 0 {
                     self.bytes -= batch.bytes;
                     *held = None;
+                    self.free.push(*slot);
                 }
             }
         }
         if self.groups.is_empty() {
             self.batches.clear();
+            self.free.clear();
             self.widest = 0;
         }
     }
@@ -866,6 +948,7 @@ mod tests {
         let charged = |op, card| {
             let mut held = groups(op);
             held.config.matching.card = card;
+            held.one_side = OneSide::new(op, false, &card);
             // Half of the rows first: what is charged must follow.
             let first = BooleanArray::from_iter((0..rows.len()).map(|row| Some(row % 2 == 1)));
             let rest = BooleanArray::from_iter((0..rows.len()).map(|row| Some(row % 2 == 0)));
@@ -881,6 +964,42 @@ mod tests {
         assert!(charged(Op::Add, Card::OneToMany) < answers / 10);
         assert!(charged(Op::And, Card::ManyToOne) < answers / 10);
         assert!(charged(Op::Add, Card::OneToOne) < answers / 10);
+        // A histogram times a histogram has no answer, and divided by one
+        // neither.
+        assert!(charged(Op::Mul, Card::ManyToOne) < answers / 10);
+        assert!(charged(Op::Div, Card::ManyToOne) < answers / 10);
+    }
+
+    /// Samples that share no step make no answer, whichever side comes first.
+    #[test]
+    fn only_samples_of_one_step_are_charged() {
+        let charged = |sides: [bool; 2], many: &[i64]| {
+            let mut held = groups(Op::Add);
+            held.config.matching.card = Card::ManyToOne;
+            held.one_side = OneSide::new(Op::Add, false, &Card::ManyToOne);
+            for side in sides {
+                let is_one = usize::from(side) == RHS;
+                let mut histograms = HistogramsBuilder::default();
+                for t in if is_one { &[0, 60][..] } else { many } {
+                    histograms.push(
+                        *t,
+                        &FloatHistogram {
+                            positive_buckets: vec![1.0; if is_one { 100 } else { 0 }],
+                            ..Default::default()
+                        },
+                    );
+                }
+                histograms.finish_row();
+                let mut values = input(&[(usize::from(side), 0.0)]);
+                values[9] = Arc::new(histograms.finish());
+                held.update_batch(&values, &[0], None, 1).unwrap();
+            }
+            held.spread - 2 * std::mem::size_of::<(i64, usize)>()
+        };
+        for sides in [[true, false], [false, true]] {
+            assert_eq!(charged(sides, &[30, 90]), 0);
+            assert_eq!(charged(sides, &[0, 30, 60]), 2 * 2 * 100 * 8);
+        }
     }
 
     /// A row takes nothing else of its batch along.
