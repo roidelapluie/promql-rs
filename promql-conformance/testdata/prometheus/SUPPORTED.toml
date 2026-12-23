@@ -1574,6 +1574,7 @@ range_queries = [
     "requests * 2 @ 0..120000/60000",
     "some_metric[1m] @ 60000",
     "some_metric[1m] @ 600000",
+    "some_metric[2m] @ 120000",
     "some_metric_with_stale_marker[3m] @ 180000",
     "some_nonexistent_metric[1m] @ 60000",
     "sort(series) @ 60000..120000/60000",

@@ -10,9 +10,9 @@ const RANGE: Bounds = Bounds {
     step_ms: 1000,
 };
 
-/// No aggregate and no grid: matrixSelector keeps the samples of one window
-/// under their own timestamps, so the scan's rows are filtered where they
-/// lie. The window is the evaluation time less the range, open at its
+/// matrixSelector keeps the samples of one window under their own timestamps.
+/// They still go through the evaluator, which resolves overlapping chunks. The
+/// window is the evaluation time less the range, open at its
 /// start.
 #[test]
 fn a_range_selector_answered_by_an_instant_query() {

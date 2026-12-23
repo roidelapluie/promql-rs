@@ -56,10 +56,11 @@ Prometheus `promql/engine.go`. Shared execution helpers live in
 `series_eval/state.rs`. All supported ID encodings use the same executor;
 selectors and range functions are not DataFusion aggregate UDFs.
 
-A top-level range selector in an instant query is different: `matrix::Window`
-filters each chunk's referenced sample span and retains the samples' own
-timestamps, after Prometheus's `matrixSelector`. It does not evaluate a step grid
-or pass through `SeriesEval`; `series::coalesce` joins its evaluated result rows.
+A top-level range selector in an instant query goes through the same boundary, as
+`Kernel::Samples`, after Prometheus's `matrixSelector`: only a walk of the whole
+series can tell which of two overlapping chunks a sample comes from. It keeps no
+window. Each sample in the only window there is, of either kind, is an answer
+under its own timestamp as it arrives.
 
 Evaluation can prune raw label fields, but always needs samples, both block edges and ID.
 The evaluator emits the requested subset of `labels, samples, block_start, block_end`
@@ -168,10 +169,12 @@ of 1000 series.
 
 Over a selection that declares `histograms`, the same walk runs on the ordinals
 of the samples of both kinds, without a `Sweep`, and `range_histogram::evaluate`
-folds the samples they stand for. The histograms of the current window stay
-decoded, as do those of a released batch that a later window can reach, and
-`last_over_time` holds one. A fold charges the work budget for the buckets it
-reads.
+folds the samples they stand for, for `anchored` and `smoothed` too. A bare range
+selector with either modifier walks its floats, and fails if a histogram, even a
+stale marker, is in what it reads once overlap is resolved. The histograms of
+the current window stay decoded, as do those of a released batch that a later
+window can reach, and `last_over_time` holds one. A fold charges the work budget
+for the buckets it reads.
 
 `histogram_count` and `histogram_sum` over `rate` or `increase` can differ from
 upstream on samples hinted as gauges. Upstream then drops the buckets while it
@@ -217,7 +220,8 @@ not shrink capacity, so this is a high-water bound, not the current window's
 length. Raw chunk length and unreachable future tails do not add a capacity
 term.
 Current evaluated results add **O(steps answered by the block)**; under `@`
-this may be the whole query grid. Budgeted ordinary output (with an
+this may be the whole query grid. A bare range selector adds every sample it
+returns, whatever the grid. Budgeted ordinary output (with an
 oversized-row exception) and the pending input batch/cursor are separate
 retained state. Above evaluation, aggregation allocates each group over its
 evaluated timestamp span with geometric left headroom, or shared flat lanes
@@ -380,8 +384,8 @@ functions, `sum`, `avg` and the binary operators; what upstream drops them from
 drops them here. The trim operators `</` and `>/` answer only for a histogram on
 the left of a float and keep its name; a pair they do not answer is no match.
 Between vectors they are always planned over both kinds of samples, which holds
-rows and not a grid of steps per group.
-`anchored` and `smoothed` selectors and bare range selectors
-refuse a selection that holds them. Series crossing partitions would
+rows and not a grid of steps per group. A bare `anchored` or `smoothed` range
+selector fails on a histogram it reads, as upstream does; under a function, or
+without a range, the modifiers read histograms. Series crossing partitions would
 require a distributed merge. This work adds neither aggregation fusion,
 cardinality tables nor runtime source validators.

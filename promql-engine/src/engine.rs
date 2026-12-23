@@ -37,7 +37,7 @@ use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
 use crate::{
-    absent, aggregate, aggregate_histogram, binary, elementwise, histogram_fn, labels, matrix,
+    absent, aggregate, aggregate_histogram, binary, elementwise, histogram_fn, labels,
     merge_series, sort, to_scalar,
 };
 
@@ -119,8 +119,8 @@ impl ExecutionOptions {
 /// A `Vector` row holds one sample, a float in `samples` or a native
 /// histogram in `histograms`, stamped with the evaluation time. A
 /// `Matrix` row holds the samples of a range selector under their own
-/// timestamps, one row per chunk, so a label set may span several rows
-/// that [`series::coalesce`] joins.
+/// timestamps, one row per series identity: chunks are joined, but two
+/// identities may share a label set, and [`series::coalesce`] joins those.
 #[derive(Debug, Clone)]
 pub enum InstantResult {
     Vector(Vec<RecordBatch>),
@@ -228,7 +228,6 @@ impl Engine {
         ctx.register_udf(histogram_fn::scale_udf());
         ctx.register_udf(histogram_fn::presence_udf());
         ctx.register_udaf(histogram_fn::buckets_udaf());
-        ctx.register_udf(matrix::udf());
         ctx.register_udaf(binary::udaf());
         ctx.register_udaf(binary::histograms::udaf());
         ctx.register_udf(binary::unnested_udf());

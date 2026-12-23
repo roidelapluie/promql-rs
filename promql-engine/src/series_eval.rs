@@ -29,21 +29,13 @@ pub(crate) mod exec;
 mod state;
 
 /// The columns evaluation answers with, given whether its input carries
-/// `histograms`. A kernel that cannot read them must not be planned over
-/// them: it would answer from the floats alone.
-pub(crate) fn evaluated_columns(kernel: Kernel, histograms: bool) -> Result<Vec<&'static str>> {
+/// `histograms`.
+pub(crate) fn evaluated_columns(kernel: Kernel, histograms: bool) -> Vec<&'static str> {
     let mut columns = vec![LABELS, SAMPLES, BLOCK_START, BLOCK_END];
-    if histograms {
-        if kernel.histogram_use().is_none() {
-            return internal_err!(
-                "{kernel:?} planned over native histograms, which it cannot read"
-            );
-        }
-        if kernel.answers_histograms() {
-            columns.push(HISTOGRAMS);
-        }
+    if histograms && kernel.answers_histograms() {
+        columns.push(HISTOGRAMS);
     }
-    Ok(columns)
+    columns
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -75,7 +67,7 @@ impl SeriesEval {
             .schema()
             .index_of_column_by_name(None, HISTOGRAMS)
             .is_some();
-        let fields = evaluated_columns(kernel, histograms)?
+        let fields = evaluated_columns(kernel, histograms)
             .into_iter()
             .map(|name| input.schema().field_with_unqualified_name(name).cloned())
             .collect::<Result<Vec<_>>>()?;

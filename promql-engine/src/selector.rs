@@ -683,6 +683,7 @@ mod tests {
                     vec![(3 * M, 1.0)],
                     vec![(4 * M, 1.0)],
                 ],
+                Kernel::Samples => unreachable!("it has one step"),
             };
             assert_eq!(got, want, "{kernel:?}");
         }

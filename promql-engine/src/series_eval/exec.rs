@@ -64,7 +64,7 @@ use crate::buffer::{EvalContext, HistogramUse, Kernel, PushCursor, WorkBudget};
 use crate::error::{EngineError, SeriesError};
 use crate::histogram::{Entries, HistogramsBuilder, HistogramsReader, Payload, HISTOGRAMS};
 use crate::params::Params;
-use crate::range::{Fold, Window};
+use crate::range::{Fold, RangeOp, Window};
 use crate::range_histogram;
 use crate::selector::{is_stale, STALE_NAN_BITS};
 use crate::series::{
@@ -102,7 +102,7 @@ impl SeriesEvalExec {
     ) -> Result<Self> {
         let input_schema = input.schema();
         let histograms = input_schema.index_of(HISTOGRAMS).is_ok();
-        let fields = evaluated_columns(kernel, histograms)?
+        let fields = evaluated_columns(kernel, histograms)
             .into_iter()
             .map(|name| input_schema.field_with_name(name).cloned().map(Arc::new))
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -304,7 +304,7 @@ impl ExecutionPlan for SeriesEvalExec {
             histograms: schema
                 .index_of(HISTOGRAMS)
                 .ok()
-                .and_then(|_| self.kernel.histogram_use()),
+                .map(|_| self.kernel.histogram_use()),
             merged: None,
             payloads: Payloads::default(),
             schema: self.schema(),
@@ -559,6 +559,18 @@ impl MergedRow {
         }
         for (&t, &v) in floats {
             push(t, v);
+        }
+        merged
+    }
+
+    /// The floats of the row as they are. A stale marker in place of each
+    /// histogram is no sample either, and passes the same timestamps.
+    fn of_floats(row: &RawRow<'_>) -> Self {
+        let mut merged = Self::new(0, row);
+        let mut floats = row.ts.iter().zip(row.vs).peekable();
+        for (t, tag) in merged.ts.iter().zip(&mut merged.tags) {
+            let float = floats.next_if(|(float_t, _)| *float_t == t);
+            *tag = float.map_or(f64::from_bits(STALE_NAN_BITS), |(_, v)| *v);
         }
         merged
     }
@@ -1034,14 +1046,44 @@ impl SeriesStream {
         self.histograms.is_some() && self.kernel.answers_histograms()
     }
 
+    /// Fail if a kernel that cannot have histograms would read one at these
+    /// times, as `matrixSelector` does. It does so for a stale marker as well.
+    fn refuse(&self, histograms: &[i64]) -> Result<()> {
+        let context = &self.block.as_ref().expect("open block").context;
+        let Kernel::Range(RangeOp::Extend(boundary)) = self.kernel else {
+            return internal_err!("{:?} reads histograms", self.kernel);
+        };
+        if context.steps() == 0 {
+            return Ok(());
+        }
+        let p = context.params();
+        let at = p.at_ms.unwrap_or(p.start_ms);
+        // What an earlier chunk has passed is not read.
+        let passed = self.current.as_ref().and_then(|c| c.fold.passed());
+        let after = passed.max(Some(p.read_start(at)));
+        let first = histograms.partition_point(|t| Some(*t) <= after);
+        if histograms.get(first).is_some_and(|t| *t <= p.read_end(at)) {
+            let e = EngineError::Query(format!(
+                "{} modifier is not supported with histograms",
+                boundary.as_str()
+            ));
+            return Err(datafusion::error::DataFusionError::External(Box::new(e)));
+        }
+        Ok(())
+    }
+
     /// Push a row that may hold histograms; false if it must resume.
     fn push_merged(&mut self, row: &RawRow<'_>, budget: &mut WorkBudget) -> Result<bool> {
         let context = &self.block.as_ref().expect("open block").context;
+        let merged = match self.merged.take() {
+            Some(merged) => merged,
+            None if self.histograms == Some(HistogramUse::Refuse) => {
+                self.refuse(&row.reader.timestamps()[row.histograms.clone()])?;
+                MergedRow::of_floats(row)
+            }
+            None => MergedRow::new(self.payloads.walked, row),
+        };
         let current = self.current.as_mut().expect("open series");
-        let merged = self
-            .merged
-            .take()
-            .unwrap_or_else(|| MergedRow::new(self.payloads.walked, row));
         if merged.ts.is_empty() {
             return Ok(true);
         }
@@ -1075,7 +1117,7 @@ impl SeriesStream {
         match self.histograms {
             Some(HistogramUse::Pick) => self.payloads.settle(&current.fold, context, decode)?,
             Some(HistogramUse::Fold { .. }) => self.payloads.cover(current.fold.live(), decode)?,
-            Some(HistogramUse::Presence) | None => {}
+            Some(HistogramUse::Presence | HistogramUse::Refuse) | None => {}
         }
         // What was decoded may be large: do not wait for the end of the batch.
         self.charge(merged.heap_size())?;
@@ -1145,8 +1187,8 @@ impl SeriesStream {
                     self.block = Some(CurrentBlock {
                         bounds,
                         context: match self.histograms {
+                            Some(HistogramUse::Refuse) | None => context,
                             Some(_) => context.over_ordinals(),
-                            None => context,
                         },
                     });
                 }

@@ -1,4 +1,5 @@
-//! The `anchored` and `smoothed` range-selector modifiers, for floats:
+//! The `anchored` and `smoothed` range-selector modifiers, and their values
+//! over floats ([`crate::range_histogram`] has those over histograms):
 //! `extendedRate`, `pickOrInterpolateLeft`/`Right`, `interpolate`,
 //! `correctForCounterResets` and `pickFirstSampleIndices` in Prometheus's
 //! `promql/functions.go`, and `smoothSeries` and `extendFloats` in its
@@ -17,47 +18,47 @@
 //! below. A series that carries start timestamps needs that port.
 
 use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
-use crate::range::{Boundary, Func, RangeOp};
-
-/// One step's samples: the window `(range_start, range_end]` widened by
-/// the reach, StaleNaN removed.
-pub struct Window<'a> {
-    pub ts: &'a [i64],
-    pub vs: &'a [f64],
-    pub range_start: i64,
-    pub range_end: i64,
-    pub range_ms: i64,
-}
+use crate::range::{Answers, Boundary, Fold, Func, RangeOp, Window};
 
 /// One step of `op`, which is one of the [`RangeOp`]s this module owns.
-/// `emit` gets the step's value at `step`, or, for [`RangeOp::Extend`],
-/// each of the points under its own timestamp.
-pub(crate) fn evaluate(op: RangeOp, w: &Window, step: i64, emit: &mut impl FnMut(i64, f64)) {
-    if w.ts.is_empty() {
-        return;
-    }
-    let value = match op {
-        RangeOp::Bounded(func, boundary) => bounded(func, boundary, w),
-        RangeOp::Smooth => smooth(w),
-        RangeOp::Extend(boundary) => {
+/// `w` holds the samples of the window widened by the reach, StaleNaN
+/// removed. `answers` gets the step's value at `step`, or, for
+/// [`RangeOp::Extend`], each of the points under its own timestamp.
+pub(crate) fn evaluate(
+    op: RangeOp,
+    w: &Window,
+    step: i64,
+    budget: &mut WorkBudget,
+    answers: &mut impl Answers,
+) {
+    if let RangeOp::Extend(boundary) = op {
+        if !w.ts.is_empty() {
             for (t, v) in extend_floats(w, boundary == Boundary::Smoothed) {
-                emit(t, v);
+                answers.push(t, v);
             }
-            return;
         }
-        RangeOp::Func(_) | RangeOp::PredictLinear(_) => {
-            unreachable!("advance_range evaluates {op:?}")
+    } else if let Some(v) = answers.fold(fold_of(op), w, budget) {
+        answers.push(step, v);
+    }
+}
+
+fn fold_of(op: RangeOp) -> Fold {
+    match op {
+        RangeOp::Bounded(func, boundary) => Fold::Bounded(func, boundary),
+        RangeOp::Smooth => Fold::Smooth,
+        RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::Extend(_) => {
+            unreachable!("{op:?} has no value at the bounds")
         }
-    };
-    if let Some(v) = value {
-        emit(step, v);
     }
 }
 
 /// The functions `AnchoredSafeFunctions` and `SmoothedSafeFunctions`
 /// admit. The planner rejects every other pairing before it builds a
 /// [`RangeOp::Bounded`].
-fn bounded(func: Func, boundary: Boundary, w: &Window) -> Option<f64> {
+pub(crate) fn bounded(func: Func, boundary: Boundary, w: &Window) -> Option<f64> {
+    if w.ts.is_empty() {
+        return None;
+    }
     let smoothed = boundary == Boundary::Smoothed;
     match func {
         Func::Rate => extended_rate(w, smoothed, true, true),
@@ -82,13 +83,14 @@ fn bounded(func: Func, boundary: Boundary, w: &Window) -> Option<f64> {
     }
 }
 
-/// `pickFirstSampleIndices` for floats alone, as 3828d4c01 left it: where `changes` and
+/// `pickFirstSampleIndices` as 3828d4c01 left it, over samples of either kind in
+/// one list: where `changes` and
 /// `resets` start counting. Under `anchored`, the last sample at or
 /// before the window start is the baseline and everything older is
 /// skipped; `None` when no sample lies after the window start, which
 /// upstream answers with no result rather than zero. Without `anchored`
 /// the count starts at the first sample.
-fn pick_first_sample_index(w: &Window, boundary: Boundary) -> Option<usize> {
+pub(crate) fn pick_first_sample_index(w: &Window, boundary: Boundary) -> Option<usize> {
     if boundary != Boundary::Anchored {
         return Some(0);
     }
@@ -108,25 +110,7 @@ fn pick_first_sample_index(w: &Window, boundary: Boundary) -> Option<usize> {
 /// the samples that straddle them.
 fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) -> Option<f64> {
     let (ts, vs, range_start, range_end) = (w.ts, w.vs, w.range_start, w.range_end);
-    let mut last = ts.len() - 1;
-    // Both searches run over `[0, last)` as upstream's `sort.Search(last,
-    // …)` does, so `first` may be the sample before the window and `last`
-    // only moves inwards.
-    let first = ts[..last]
-        .partition_point(|t| *t <= range_start)
-        .saturating_sub(1);
-    if smoothed {
-        last = ts[..last].partition_point(|t| *t < range_end);
-    }
-    if ts[last] <= range_start {
-        return None;
-    }
-    // Upstream still answers here if a start timestamp shows a reset
-    // inside the lookback (607f80e3f); without one it cannot.
-    if smoothed && ts[first] > range_end {
-        return None;
-    }
-
+    let (first, last) = bound_samples(w, smoothed)?;
     let left = pick_or_interpolate_left(ts, vs, first, range_start, smoothed, is_counter);
     let right = pick_or_interpolate_right(ts, vs, last, range_end, smoothed, is_counter);
     let mut result = right - left;
@@ -149,6 +133,32 @@ fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) ->
         result /= w.range_ms as f64 / 1000.0;
     }
     Some(result)
+}
+
+/// The samples the values at the two bounds are read from, in a window that is
+/// not empty, or `None` where `extendedRate` and `extendedHistogramRate` have
+/// no answer.
+pub(crate) fn bound_samples(w: &Window, smoothed: bool) -> Option<(usize, usize)> {
+    let (ts, range_start, range_end) = (w.ts, w.range_start, w.range_end);
+    let mut last = ts.len() - 1;
+    // Both searches run over `[0, last)` as upstream's `sort.Search(last,
+    // …)` does, so `first` may be the sample before the window and `last`
+    // only moves inwards.
+    let first = ts[..last]
+        .partition_point(|t| *t <= range_start)
+        .saturating_sub(1);
+    if smoothed {
+        last = ts[..last].partition_point(|t| *t < range_end);
+    }
+    if ts[last] <= range_start {
+        return None;
+    }
+    // Upstream still answers here if a start timestamp shows a reset
+    // inside the lookback (607f80e3f); without one it cannot.
+    if smoothed && ts[first] > range_end {
+        return None;
+    }
+    Some((first, last))
 }
 
 /// `pickOrInterpolateLeft` without start timestamps: the value at the
@@ -232,7 +242,7 @@ fn correct_for_counter_resets(left: f64, right: f64, points: &[f64]) -> f64 {
 ///
 /// A series with no value at any step has an empty row, which result
 /// collection drops: a7f6dfeb1 made `smoothSeries` leave it out too.
-fn smooth(w: &Window) -> Option<f64> {
+pub(crate) fn smooth(w: &Window) -> Option<f64> {
     let (ts, vs, at) = (w.ts, w.vs, w.range_end);
     let i = ts.partition_point(|t| *t < at);
     if i < ts.len() && ts[i] == at {
@@ -300,7 +310,7 @@ pub(crate) fn advance_extended(
     vs: &[f64],
     op: RangeOp,
     budget: &mut WorkBudget,
-    mut emit: impl FnMut(i64, f64),
+    answers: &mut impl Answers,
 ) {
     let WindowBuffer {
         base,
@@ -341,20 +351,19 @@ pub(crate) fn advance_extended(
         let h = ts.partition_point(|t| *t <= range_end + ahead);
         let w = window(l, h, range_end);
         if let RangeOp::Extend(_) = op {
-            evaluate(op, &w, at, &mut emit);
+            evaluate(op, &w, at, budget, answers);
             budget.account_kernel(h - l);
             *next_step = steps;
             return;
         }
         let value = *pinned_value.get_or_insert_with(|| {
-            let mut value = None;
-            evaluate(op, &w, at, &mut |_, v| value = Some(v));
+            let value = answers.fold(fold_of(op), &w, budget);
             budget.account_kernel(h - l);
             value
         });
         while *next_step < steps && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
+                answers.push(context.step_at(*next_step), v);
             }
             *next_step += 1;
         }
@@ -385,7 +394,7 @@ pub(crate) fn advance_extended(
         if !budget.take() {
             break;
         }
-        evaluate(op, &window(l, h, range_end), step, &mut emit);
+        evaluate(op, &window(l, h, range_end), step, budget, answers);
         budget.account_kernel(h - l);
         next += 1;
         step = step.wrapping_add(p.step_ms);
@@ -416,14 +425,13 @@ mod tests {
     }
 
     fn value(op: RangeOp, w: &Window) -> Option<f64> {
-        let mut out = None;
-        evaluate(op, w, 0, &mut |_, v| out = Some(v));
-        out
+        fold_of(op).of(w)
     }
 
     fn points(op: RangeOp, w: &Window) -> Vec<(i64, f64)> {
         let mut out = Vec::new();
-        evaluate(op, w, 0, &mut |t, v| out.push((t, v)));
+        let budget = &mut WorkBudget::new(usize::MAX);
+        evaluate(op, w, 0, budget, &mut |t, v| out.push((t, v)));
         out
     }
 

@@ -128,21 +128,18 @@ nothing may cast it through an ordinary NaN.
 A selection that holds native-histogram samples declares one more column,
 `histograms`, a list of `(timestamp, histogram)` per row beside `samples`;
 `histogram.rs` defines its type and builds it. A timestamp is in at most one of
-the two lists, and a row then needs a sample in either. The name is reserved:
-a column called `histograms` of any other type is a schema error. Chunks of an
+the two lists, and a row then needs a sample in either. The name is reserved: a
+column called `histograms` of any other type is a schema error. Chunks of an
 identity ascend by their earliest timestamp across both lists, and overlap is
 decided across both: a timestamp an earlier chunk has passed is skipped whatever
-its sample type. A stale marker is a
-histogram whose `sum` is StaleNaN. A selection of floats alone must not declare
-the column. Selectors and the operators that
-[handle histograms](engine.md#non-goals) read it. Planning any other operator
-over such a selection fails rather than answering from the floats alone. A
+its sample type. A stale marker is a histogram whose `sum` is StaleNaN. A
+selection of floats alone must not declare the column. Every selector reads it,
+and what upstream drops histograms from [drops them](engine.md#non-goals). A
 source may decide on the column from metadata, before it reads a sample, and
 then declare one that turns out empty. The schema alone then decides how the
-query runs: on the slower histogram path, with an operator that lacks histogram
-support refusing the selection, and `label_replace` and `label_join` failing at
-once on series they give one label set if these share an evaluation timestamp,
-which `count` over floats alone counts.
+query runs: on the slower histogram path, and with `label_replace` and
+`label_join` failing at once on series they give one label set if these share an
+evaluation timestamp, which `count` over floats alone counts.
 
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the

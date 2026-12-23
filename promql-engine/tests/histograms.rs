@@ -5,13 +5,22 @@
 //! may hand the same samples over in.
 
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use datafusion::arrow::array::{RecordBatch, UInt64Array};
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::catalog::Session;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::{
     series, Engine, EngineOptions, ExecutionOptions, InstantResult, MemorySeriesSource, RangeQuery,
-    Series,
+    SelectHints, Series, SeriesSource,
 };
 use promql_model::histogram::{CounterResetHint, FloatHistogram, Span};
-use promql_parser::SeriesDescription;
+use promql_parser::ast::LabelMatcher;
+use promql_parser::{ParserOptions, SeriesDescription};
 
 const INTERVAL_MS: i64 = 30_000;
 
@@ -62,7 +71,10 @@ fn layouts() -> Vec<(&'static str, MemorySeriesSource)> {
 
 fn engine(batch_size: usize) -> Engine {
     let execution = ExecutionOptions::new().with_batch_size(NonZeroUsize::new(batch_size).unwrap());
-    Engine::blocking_with_options(EngineOptions::new().with_execution_options(execution)).unwrap()
+    let options = EngineOptions::new()
+        .with_execution_options(execution)
+        .with_parser_options(ParserOptions::new().with_extended_range_selectors(true));
+    Engine::blocking_with_options(options).unwrap()
 }
 
 fn points(s: &Series) -> Vec<(i64, Point)> {
@@ -287,6 +299,22 @@ fn a_long_row_keeps_its_histograms_across_suspensions() {
         })
         .collect();
     assert!(points(got) == want, "wrong samples picked");
+
+    let query = format!("x[{SAMPLES}ms]");
+    let result = engine(8192).instant_query(&source, &query, SAMPLES - 1);
+    let InstantResult::Matrix(batches) = result.unwrap() else {
+        panic!("a matrix");
+    };
+    let [got] = &series::decode(&batches).unwrap()[..] else {
+        panic!("one series");
+    };
+    let want: Vec<_> = (0..SAMPLES)
+        .map(|t| match t % 3 {
+            0 => (t, Point::Float((t as f64).to_bits())),
+            _ => (t, Point::Histogram(histogram(t))),
+        })
+        .collect();
+    assert!(points(got) == want, "wrong samples in the matrix");
 }
 
 /// A series of histograms goes stale with a histogram: a series description
@@ -1136,6 +1164,12 @@ fn a_range_function_folds_every_window_afresh() {
         "rate(x[2m] @ 100)",
         "last_over_time(x[1m] @ 100)",
         "predict_linear(x[2m] @ 100, 60)",
+        "x smoothed",
+        "x @ 100 smoothed",
+        "rate(x[2m] anchored)",
+        "increase(x[70s] smoothed)",
+        "delta(x[2m] offset 10s smoothed)",
+        "increase(x[2m] @ 200 anchored)",
     ] {
         for (start, end, step) in [(0, 600_000, 30_000), (0, 600_000, 7_000)] {
             let range = RangeQuery::new(start, end, step);
@@ -1211,5 +1245,572 @@ fn an_empty_first_span_is_a_histogram_without_buckets() {
         };
         let got = f64::from_bits(*bits);
         assert!((got - count).abs() < 0.02, "{query}: {got}, not {count}");
+    }
+}
+
+/// The samples of a bare range selector are those of its window, under their
+/// own timestamps, whatever their kind.
+#[test]
+fn a_range_selector_is_the_samples_of_its_window_of_either_kind() {
+    let mut kinds = (0, 0);
+    for (at, window_ms, offset_ms) in [
+        (0, 60_000, 0),
+        (120_000, 120_000, 0),
+        (200_000, 150_000, 0),
+        (300_000, 95_000, 30_000),
+        (600_000, 700_000, 0),
+        (5_000_000, 60_000, 0),
+    ] {
+        let end = at - offset_ms;
+        let mut want: Answer = descriptions().iter().filter_map(stored).collect();
+        for (_, points) in &mut want {
+            points.retain(|(t, p)| end - window_ms < *t && *t <= end && !is_stale(p));
+            let histogram = |(_, p): &&(i64, Point)| matches!(p, Point::Histogram(_));
+            let histograms = points.iter().filter(histogram).count();
+            kinds.0 += points.len() - histograms;
+            kinds.1 += histograms;
+        }
+        want.retain(|(_, points)| !points.is_empty());
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        let query = format!("x[{window_ms}ms] offset {offset_ms}ms");
+        for batch_size in [1, 8192] {
+            let engine = engine(batch_size);
+            for (layout, source) in layouts() {
+                let result = engine.instant_query(&source, &query, at).unwrap();
+                let InstantResult::Matrix(batches) = result else {
+                    panic!("a matrix");
+                };
+                let got = series::coalesce(series::decode(&batches).unwrap()).unwrap();
+                assert_eq!(answer(&got), want, "{query} at {at}, {layout}");
+            }
+        }
+    }
+    assert!(kinds.0 > 20 && kinds.1 > 20, "{kinds:?}");
+}
+
+/// A stale marker among histograms is in none of them, and a series of
+/// nothing else is not in the matrix.
+#[test]
+fn a_stale_histogram_is_not_a_sample_of_a_range_selector() {
+    let histogram = |sum: f64| FloatHistogram {
+        sum,
+        ..FloatHistogram::default()
+    };
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let series = |pod: &str, sums: &[f64]| {
+        let samples = (0..)
+            .step_by(10)
+            .zip(sums.iter().map(|sum| histogram(*sum)));
+        Series::new(&[("__name__", "x"), ("pod", pod)], vec![], vec![])
+            .and_then(|s| s.with_histograms(samples.collect()))
+            .unwrap()
+    };
+    let source = MemorySeriesSource::try_new(vec![
+        series("a", &[1.0, f64::NAN, stale, 2.0]),
+        series("b", &[stale, stale]),
+    ])
+    .unwrap();
+    let result = engine(8192).instant_query(&source, "x[1m]", 40).unwrap();
+    let InstantResult::Matrix(batches) = result else {
+        panic!("a matrix");
+    };
+    let got = answer(&series::decode(&batches).unwrap());
+    let [(pod, points)] = got.as_slice() else {
+        panic!("one series: {got:?}");
+    };
+    let times: Vec<i64> = points.iter().map(|(t, _)| *t).collect();
+    assert_eq!((pod.as_str(), times), ("a", vec![0, 10, 30]));
+}
+
+/// Over histograms that all have one bucket, the modifiers answer with a
+/// histogram whose count, sum and bucket are what they answer over floats of
+/// the same values: resets show in all of them alike, and a hint at one, which
+/// a sample keeps when it is interpolated, does not count it twice.
+#[test]
+fn anchored_and_smoothed_rates_of_histograms_are_those_of_their_counts() {
+    // Every kind of reset position: at a window's edge, in a row, at the end.
+    let values = [
+        5.0, 10.0, 3.0, 4.0, 9.0, 2.0, 1.0, 1.0, 6.0, 7.0, 0.5, 8.0, 12.0, 20.0, 1.0,
+    ];
+    // Uneven, with a gap longer than the lookback below.
+    let times = [
+        0, 30, 60, 90, 125, 150, 180, 200, 240, 270, 300, 600, 630, 655, 700,
+    ]
+    .map(|s| s * 1000);
+    let histogram = |v: f64, counter_reset_hint| FloatHistogram {
+        counter_reset_hint,
+        count: v,
+        sum: v,
+        positive_spans: vec![Span {
+            offset: 0,
+            length: 1,
+        }],
+        positive_buckets: vec![v],
+        ..FloatHistogram::default()
+    };
+    let floats = Series::new(&[("__name__", "f")], times.to_vec(), values.to_vec()).unwrap();
+    let hint = |i: usize| match i {
+        0 => CounterResetHint::UnknownCounterReset,
+        i if values[i] < values[i - 1] => CounterResetHint::CounterReset,
+        _ => CounterResetHint::NotCounterReset,
+    };
+    let histograms = |name: &str, hint: &dyn Fn(usize) -> CounterResetHint| {
+        let samples = (0..values.len()).map(|i| (times[i], histogram(values[i], hint(i))));
+        Series::new(&[("__name__", name)], vec![], vec![])
+            .and_then(|s| s.with_histograms(samples.collect()))
+            .unwrap()
+    };
+    let source = MemorySeriesSource::try_new(vec![
+        floats,
+        histograms("h", &|_| CounterResetHint::UnknownCounterReset),
+        histograms("hinted", &hint),
+    ])
+    .unwrap();
+    let engine = engine(8192);
+    let mut compared = 0;
+    for call in [
+        "rate(m[1m] anchored)",
+        "increase(m[2m] anchored)",
+        "delta(m[2m] anchored)",
+        "rate(m[1m] smoothed)",
+        "increase(m[10s] smoothed)",
+        "increase(m[2m] smoothed)",
+        "delta(m[2m] smoothed)",
+        "increase(m[2m] offset -20s smoothed)",
+    ] {
+        let range = RangeQuery {
+            lookback_ms: 100_000,
+            ..RangeQuery::new(0, 800_000, 5_000)
+        };
+        let of = |metric: &str| {
+            let query = call.replace("m[", &format!("{metric}["));
+            match answers(&engine, &source, &query, &range).as_slice() {
+                [(_, points)] => points.clone(),
+                other => panic!("{query}: {other:?}"),
+            }
+        };
+        for metric in ["h", "hinted"] {
+            let (floats, histograms) = (of("f"), of(metric));
+            assert_eq!(floats.len(), histograms.len(), "{call}");
+            for ((t, float), (u, histogram)) in floats.iter().zip(&histograms) {
+                let (Point::Float(want), Point::Histogram(got)) = (float, histogram) else {
+                    panic!("{call} at {t}: {float:?}, {histogram:?}");
+                };
+                let want = f64::from_bits(*want);
+                let bucket: f64 = got.positive_buckets.iter().sum();
+                for got in [got.count, got.sum, bucket] {
+                    assert!((got - want).abs() < 1e-9, "{call} at {t}: {got}, {want}");
+                }
+                assert_eq!(t, u, "{call}");
+                assert_eq!(got.counter_reset_hint, CounterResetHint::GaugeType);
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 1000, "{compared}");
+}
+
+/// `smoothed` on an instant selector: the sample at the step, one between two,
+/// the last carried forward without its hint, and none before the first.
+#[test]
+fn a_smoothed_selector_interpolates_between_histograms() {
+    let histogram = |count: f64, counter_reset_hint| FloatHistogram {
+        count,
+        counter_reset_hint,
+        ..FloatHistogram::default()
+    };
+    use CounterResetHint::{CounterReset, GaugeType, NotCounterReset, UnknownCounterReset};
+    let series = |pod: &str, floats: &[i64], samples: Vec<(i64, FloatHistogram)>| {
+        let values = vec![1.0; floats.len()];
+        Series::new(&[("__name__", "x"), ("pod", pod)], floats.to_vec(), values)
+            .and_then(|s| s.with_histograms(samples))
+            .unwrap()
+    };
+    let counter = vec![
+        (10, histogram(4.0, UnknownCounterReset)),
+        (20, histogram(8.0, NotCounterReset)),
+        (30, histogram(2.0, CounterReset)),
+    ];
+    let gauge = vec![
+        (10, histogram(4.0, GaugeType)),
+        (20, histogram(2.0, GaugeType)),
+    ];
+    let custom = FloatHistogram {
+        schema: -53,
+        custom_values: vec![1.0].into(),
+        ..histogram(1.0, UnknownCounterReset)
+    };
+    let source = MemorySeriesSource::try_new(vec![
+        series("counter", &[], counter),
+        series(
+            "custom",
+            &[],
+            vec![(10, histogram(4.0, GaugeType)), (20, custom)],
+        ),
+        series("gauge", &[], gauge),
+        // The float at 40 is ahead of the first step it silences.
+        series("mixed", &[40], vec![(10, histogram(4.0, GaugeType))]),
+    ])
+    .unwrap();
+    let range = RangeQuery {
+        lookback_ms: 20,
+        ..RangeQuery::new(5, 45, 5)
+    };
+    let got: Vec<(String, Vec<_>)> = answers(&engine(8192), &source, "x smoothed", &range)
+        .into_iter()
+        .map(|(pod, points)| {
+            let points = points.into_iter().map(|(t, p)| match p {
+                Point::Float(bits) => (t, f64::from_bits(bits), None),
+                Point::Histogram(h) => (t, h.count, Some(h.counter_reset_hint)),
+            });
+            (pod, points.collect())
+        })
+        .collect();
+    let want = [
+        (
+            "counter",
+            vec![
+                (10, 4.0, Some(UnknownCounterReset)),
+                (15, 6.0, Some(UnknownCounterReset)),
+                (20, 8.0, Some(NotCounterReset)),
+                (25, 1.0, Some(CounterReset)),
+                (30, 2.0, Some(CounterReset)),
+                (35, 2.0, Some(UnknownCounterReset)),
+                (40, 2.0, Some(UnknownCounterReset)),
+                (45, 2.0, Some(UnknownCounterReset)),
+            ],
+        ),
+        (
+            "custom",
+            vec![
+                (10, 4.0, Some(GaugeType)),
+                (20, 1.0, Some(UnknownCounterReset)),
+                (25, 1.0, Some(UnknownCounterReset)),
+                (30, 1.0, Some(UnknownCounterReset)),
+                (35, 1.0, Some(UnknownCounterReset)),
+            ],
+        ),
+        (
+            "gauge",
+            vec![
+                (10, 4.0, Some(GaugeType)),
+                (15, 3.0, Some(GaugeType)),
+                (20, 2.0, Some(GaugeType)),
+                (25, 2.0, Some(UnknownCounterReset)),
+                (30, 2.0, Some(UnknownCounterReset)),
+                (35, 2.0, Some(UnknownCounterReset)),
+            ],
+        ),
+        (
+            "mixed",
+            vec![
+                (10, 4.0, Some(GaugeType)),
+                (15, 4.0, Some(UnknownCounterReset)),
+                (40, 1.0, None),
+                (45, 1.0, None),
+            ],
+        ),
+    ]
+    .map(|(pod, points)| (pod.to_owned(), points));
+    assert_eq!(got, want);
+}
+
+/// The anchor is the last sample at or before the window's start, of whatever
+/// kind; the count goes on from it.
+#[test]
+fn anchored_counts_start_at_a_sample_of_either_kind() {
+    fn changed(prev: &Point, curr: &Point) -> bool {
+        match (prev, curr) {
+            (Point::Histogram(p), Point::Histogram(c)) => !c.equals(p),
+            (p, c) => p != c,
+        }
+    }
+    fn reset(prev: &Point, curr: &Point) -> bool {
+        match (prev, curr) {
+            (Point::Histogram(p), Point::Histogram(c)) => c.detect_reset(p),
+            (Point::Float(p), Point::Float(c)) => f64::from_bits(*c) < f64::from_bits(*p),
+            _ => true,
+        }
+    }
+    type Differ = fn(&Point, &Point) -> bool;
+    let cases: [(&str, Differ); 2] = [("changes", changed), ("resets", reset)];
+    let range = RangeQuery {
+        lookback_ms: 60_000,
+        ..RangeQuery::new(0, 600_000, 7_000)
+    };
+    for (func, differ) in cases {
+        let mut want: Answer = descriptions().iter().filter_map(stored).collect();
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, points) in &mut want {
+            let samples: Vec<_> = points.drain(..).filter(|(_, p)| !is_stale(p)).collect();
+            for t in (0..=range.end_ms).step_by(range.step_ms as usize) {
+                let start = t - 95_000;
+                let anchor = samples
+                    .iter()
+                    .rfind(|(at, _)| *at <= start && *at > start - range.lookback_ms);
+                let window = samples.iter().filter(|(at, _)| start < *at && *at <= t);
+                let mut window: Vec<_> = window.map(|(_, p)| p).collect();
+                if window.is_empty() {
+                    continue;
+                }
+                window.splice(0..0, anchor.map(|(_, p)| p));
+                let n = window.windows(2).filter(|p| differ(p[0], p[1])).count();
+                points.push((t, Point::Float((n as f64).to_bits())));
+            }
+        }
+        want.retain(|(_, points)| !points.is_empty());
+        let query = format!("{func}(x[95s] anchored)");
+        for batch_size in [1, 8192] {
+            let engine = engine(batch_size);
+            for (layout, source) in layouts() {
+                let got = answers(&engine, &source, &query, &range);
+                assert_eq!(got, want, "{query}, {layout}, batches of {batch_size}");
+            }
+        }
+    }
+}
+
+/// `matrixSelector` fails where a bare range selector with a modifier reads a
+/// histogram, be it a stale marker, and only there.
+#[test]
+fn a_bare_anchored_or_smoothed_range_refuses_a_histogram_it_reads() {
+    let histogram = |sum: f64| FloatHistogram {
+        sum,
+        ..FloatHistogram::default()
+    };
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    const M: i64 = 60_000;
+    // The window of `x[5m]` at 20m, with the default lookback of 5m, reads
+    // (10m, 20m] anchored and (10m, 25m] smoothed.
+    let cases = [
+        (10 * M, 1.0, false, false),
+        (10 * M + 1, 1.0, true, true),
+        (17 * M, stale, true, true),
+        (20 * M, 1.0, true, true),
+        (20 * M + 1, 1.0, false, true),
+        (25 * M, 1.0, false, true),
+        (25 * M + 1, 1.0, false, false),
+    ];
+    for (at, sum, anchored, smoothed) in cases {
+        let build = || {
+            let floats = Series::new(
+                &[("__name__", "x"), ("pod", "a")],
+                vec![14 * M, 18 * M, 21 * M],
+                vec![1.0, 2.0, 3.0],
+            );
+            let histograms = Series::new(&[("__name__", "x"), ("pod", "b")], vec![], vec![])
+                .and_then(|s| s.with_histograms(vec![(at, histogram(sum))]));
+            MemorySeriesSource::try_new(vec![floats.unwrap(), histograms.unwrap()]).unwrap()
+        };
+        for (modifier, refused) in [("anchored", anchored), ("smoothed", smoothed)] {
+            for source in [
+                build(),
+                build().blocks(NonZeroU64::new(7 * M as u64).unwrap()),
+            ] {
+                let query = format!("x[5m] {modifier}");
+                let result = engine(8192).instant_query(&source, &query, 20 * M);
+                match result {
+                    Err(e) if refused => assert_eq!(
+                        e.to_string(),
+                        format!("{modifier} modifier is not supported with histograms")
+                    ),
+                    Ok(InstantResult::Matrix(batches)) if !refused => {
+                        let got = answer(&series::decode(&batches).unwrap());
+                        // Smoothed, the bounds are between 14m and 18m, and
+                        // between 18m and 21m.
+                        let (first, last) = match modifier {
+                            "smoothed" => (1.25, 2.0 + 2.0 / 3.0),
+                            _ => (1.0, 2.0f64),
+                        };
+                        let want = [(15 * M, first), (18 * M, 2.0), (20 * M, last)]
+                            .map(|(t, v)| (t, Point::Float(v.to_bits())))
+                            .to_vec();
+                        assert_eq!(got, [("a".to_owned(), want)], "{query}, {at}");
+                    }
+                    other => panic!("{query}, histogram at {at}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// The chunks of one series as they are, in one batch or in one each.
+#[derive(Debug)]
+struct Chunks(Vec<RecordBatch>);
+
+#[async_trait]
+impl SeriesSource for Chunks {
+    async fn select(
+        &self,
+        _: &dyn Session,
+        _: &[LabelMatcher],
+        _: SelectHints,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let schema = self.0[0].schema();
+        let batches = std::slice::from_ref(&self.0);
+        Ok(MemorySourceConfig::try_new_exec(batches, schema, None)?)
+    }
+}
+
+const MINUTE: i64 = 60_000;
+
+/// A chunk's floats, then its histograms by their sums, at minutes.
+type Chunk = (&'static [(i64, f64)], &'static [(i64, f64)]);
+
+fn chunks(chunks: &[Chunk], one_batch: bool) -> Chunks {
+    let series = |(floats, sums): &Chunk| {
+        let (ts, vs) = floats.iter().map(|(t, v)| (t * MINUTE, *v)).unzip();
+        let histogram = |sum| FloatHistogram {
+            sum,
+            ..FloatHistogram::default()
+        };
+        let histograms = sums.iter().map(|(t, sum)| (t * MINUTE, histogram(*sum)));
+        Series::new(&[("__name__", "x")], ts, vs)
+            .and_then(|s| s.with_histograms(histograms.collect()))
+            .unwrap()
+    };
+    let block = series::Block {
+        start_ms: 0,
+        end_ms: 60 * MINUTE,
+    };
+    let batches: Vec<_> = chunks
+        .iter()
+        .map(|chunk| {
+            let mut rows = vec![series(chunk)];
+            // Batches of one selection agree on having the column.
+            if chunks.iter().any(|(_, sums)| !sums.is_empty()) {
+                let other = Series::new(&[("__name__", "y")], vec![], vec![]);
+                let one = vec![(0, FloatHistogram::default())];
+                rows.push(other.and_then(|s| s.with_histograms(one)).unwrap());
+            }
+            let batch = series::encode(&["__name__".to_owned()], &rows, block).unwrap();
+            let mut fields = batch.schema().fields().to_vec();
+            fields.push(Arc::new(Field::new(
+                series::SERIES_ID,
+                DataType::UInt64,
+                false,
+            )));
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(UInt64Array::from(vec![7; rows.len()])));
+            let schema = Arc::new(Schema::new(fields));
+            RecordBatch::try_new(schema, columns).unwrap().slice(0, 1)
+        })
+        .collect();
+    match one_batch {
+        true => Chunks(vec![concat_batches(&batches[0].schema(), &batches).unwrap()]),
+        false => Chunks(batches),
+    }
+}
+
+/// A sample's minute, its kind and its value, or a histogram's sum.
+type Sample = (i64, char, f64);
+
+/// The matrix `query` answers at 20m: floats, then histograms.
+fn matrix_at_20m(source: &Chunks, query: &str) -> Result<Vec<Sample>, String> {
+    let result = engine(8192).instant_query(source, query, 20 * MINUTE);
+    let InstantResult::Matrix(batches) = result.map_err(|e| e.to_string())? else {
+        panic!("a matrix");
+    };
+    let rows = series::decode(&batches).unwrap();
+    let row = match rows.as_slice() {
+        [] => return Ok(vec![]),
+        [row] => row,
+        _ => panic!("one series in one row: {rows:?}"),
+    };
+    let floats = row.timestamps().iter().zip(row.values());
+    let histograms = row
+        .histograms()
+        .iter()
+        .map(|(t, h)| (t / MINUTE, 'h', h.sum));
+    let floats = floats.map(|(t, v)| (t / MINUTE, 'f', *v));
+    Ok(floats.chain(histograms).collect())
+}
+
+/// Chunks of one series may overlap, and the first one wins, whatever the kinds
+/// of the samples.
+#[test]
+fn a_range_selector_takes_overlapping_chunks_by_precedence() {
+    let cases: [(&str, [Chunk; 2], &[Sample]); 5] = [
+        (
+            "floats",
+            [
+                (&[(14, 1.0), (18, 2.0)], &[]),
+                (&[(17, 8.0), (18, 9.0), (19, 3.0)], &[]),
+            ],
+            &[(18, 'f', 2.0), (19, 'f', 3.0)],
+        ),
+        (
+            "histograms",
+            [
+                (&[], &[(14, 1.0), (18, 2.0)]),
+                (&[], &[(17, 8.0), (18, 9.0), (19, 3.0)]),
+            ],
+            &[(18, 'h', 2.0), (19, 'h', 3.0)],
+        ),
+        (
+            "a float before a histogram",
+            [
+                (&[(14, 1.0), (18, 2.0)], &[]),
+                (&[(20, 4.0)], &[(18, 9.0), (19, 3.0)]),
+            ],
+            &[(18, 'f', 2.0), (20, 'f', 4.0), (19, 'h', 3.0)],
+        ),
+        (
+            "a histogram before a float",
+            [
+                (&[(14, 1.0)], &[(18, 2.0)]),
+                (&[(17, 8.0), (18, 9.0), (19, 3.0)], &[]),
+            ],
+            &[(19, 'f', 3.0), (18, 'h', 2.0)],
+        ),
+        (
+            "past the window",
+            [(&[(16, 1.0), (30, 2.0)], &[]), (&[(18, 9.0)], &[])],
+            &[(16, 'f', 1.0)],
+        ),
+    ];
+    for (name, overlapping, want) in cases {
+        for one_batch in [true, false] {
+            let source = chunks(&overlapping, one_batch);
+            let got = matrix_at_20m(&source, "x[5m]");
+            assert_eq!(got.as_deref(), Ok(want), "{name}, one batch: {one_batch}");
+        }
+    }
+}
+
+/// A histogram an earlier chunk has passed is no sample, and so none a modifier
+/// refuses; one outside the read window still passes what follows it.
+#[test]
+fn a_bare_anchored_or_smoothed_range_refuses_by_precedence() {
+    let refused = |modifier: &str| {
+        Err(format!(
+            "{modifier} modifier is not supported with histograms"
+        ))
+    };
+    for one_batch in [true, false] {
+        for modifier in ["anchored", "smoothed"] {
+            let answer = |overlapping: &[Chunk]| {
+                matrix_at_20m(
+                    &chunks(overlapping, one_batch),
+                    &format!("x[5m] {modifier}"),
+                )
+            };
+            let passed = answer(&[
+                (&[(15, 1.0), (18, 2.0)], &[]),
+                (&[(20, 3.0)], &[(17, 8.0), (18, 9.0)]),
+            ]);
+            let want = vec![(15, 'f', 1.0), (18, 'f', 2.0), (20, 'f', 3.0)];
+            assert_eq!(passed, Ok(want), "{modifier}, one batch: {one_batch}");
+
+            let read = answer(&[
+                (&[(15, 1.0), (18, 2.0)], &[]),
+                (&[(20, 3.0)], &[(17, 8.0), (19, 9.0)]),
+            ]);
+            assert_eq!(read, refused(modifier), "one batch: {one_batch}");
+
+            let outside = answer(&[(&[(15, 1.0)], &[(30, 8.0)]), (&[(18, 9.0)], &[])]);
+            // Nothing is left after the start of the window.
+            assert_eq!(outside, Ok(vec![]), "{modifier}, one batch: {one_batch}");
+        }
     }
 }

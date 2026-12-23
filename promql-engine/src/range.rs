@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::extended;
 use crate::math;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
@@ -188,6 +189,11 @@ pub(crate) enum Fold {
         seconds: f64,
         at: i64,
     },
+    /// See [`RangeOp::Bounded`]. The window is widened by the reach, its
+    /// bounds are not, here and for [`Fold::Smooth`].
+    Bounded(Func, Boundary),
+    /// See [`RangeOp::Smooth`].
+    Smooth,
 }
 
 impl Fold {
@@ -197,6 +203,8 @@ impl Fold {
         match self {
             Fold::Func(func) => evaluate(func, w),
             Fold::PredictLinear { seconds, at } => predict_linear(w, seconds, at),
+            Fold::Bounded(func, boundary) => extended::bounded(func, boundary, w),
+            Fold::Smooth => extended::smooth(w),
         }
     }
 }

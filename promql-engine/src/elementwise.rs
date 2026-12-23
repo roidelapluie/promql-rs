@@ -691,8 +691,7 @@ pub fn apply(samples: &ListArray, bound: Option<Bound>) -> Result<ListArray> {
 /// The kernel's `timestamps`, `values` and `holds` cover only the referenced
 /// child span, not the whole backing array. Original row offsets still
 /// address that backing array, so predicate counts subtract its first offset.
-/// Matrix selection shares this contract with filtering comparisons.
-pub(crate) fn filtered(
+fn filtered(
     samples: &ListArray,
     timestamps: &ArrayRef,
     values: &Float64Array,

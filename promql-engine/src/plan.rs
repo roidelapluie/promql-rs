@@ -60,7 +60,6 @@ use crate::histogram::HISTOGRAMS;
 use crate::histogram_fn;
 use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
-use crate::matrix;
 use crate::merge_series;
 use crate::params::{step_count, Params, Reach};
 use crate::range::{Boundary, Func, RangeOp};
@@ -699,14 +698,11 @@ impl Planner<'_> {
     }
 
     /// Ask the store for `vs` under `hints` and start a plan on the
-    /// resulting table. `reads_histograms` is whether the caller's kernel
-    /// can evaluate a selection that holds histograms; the last value says
-    /// whether this one does.
+    /// resulting table. The last value says whether it holds histograms.
     async fn scan(
         &mut self,
         vs: &VectorSelector,
         hints: SelectHints,
-        reads_histograms: bool,
     ) -> Result<(LogicalPlanBuilder, Vec<String>, bool), EngineError> {
         reject_unsupported_modifiers(vs)?;
         let table = SelectorTable::try_new(
@@ -717,8 +713,6 @@ impl Planner<'_> {
             hints,
         )
         .await?;
-        // The evaluator binds the columns it knows and ignores the rest, so
-        // without this a query would be answered from the floats alone.
         // The name is reserved: a column of another type is more likely a
         // source's mistake than one of its own fields.
         let mut histograms = false;
@@ -729,11 +723,6 @@ impl Planner<'_> {
                     "`{HISTOGRAMS}` is {}, expected {expected}",
                     field.data_type()
                 )));
-            }
-            if !reads_histograms {
-                return Err(EngineError::Unsupported(
-                    "a range or smoothed selection holding native histograms".into(),
-                ));
             }
             histograms = true;
         }
@@ -783,8 +772,7 @@ impl Planner<'_> {
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
-        let reads_histograms = kernel.histogram_use().is_some();
-        let (builder, label_names, histograms) = self.scan(vs, hints, reads_histograms).await?;
+        let (builder, label_names, histograms) = self.scan(vs, hints).await?;
         let histograms = histograms && kernel.answers_histograms();
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
@@ -1871,8 +1859,7 @@ impl Planner<'_> {
             },
         );
         let kernel = Kernel::Range(op);
-        let reads_histograms = kernel.histogram_use().is_some();
-        let (builder, input_names, histograms) = self.scan(vs, hints, reads_histograms).await?;
+        let (builder, input_names, histograms) = self.scan(vs, hints).await?;
         let histograms = histograms && kernel.answers_histograms();
         let drops_metric_name = op.drops_metric_name();
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
@@ -1939,38 +1926,22 @@ impl Planner<'_> {
         // back by the range at the block it cuts. There is no function
         // above the selector to name.
         let hints = self.hints(&params, Some(params.window_ms), Above::default());
-        let (builder, label_names, _) = self.scan(vs, hints, false).await?;
-        if let Some(boundary) = boundary {
-            // `extendFloats` reads the samples just outside the window,
-            // which may lie in another chunk: unlike the filter below it
-            // folds the series' chunks in order, as a range function does.
-            let kernel = Kernel::Range(RangeOp::Extend(boundary));
-            let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
-            let plan = LogicalPlanBuilder::from(eval)
-                .project(canonical(col(LABELS)))?
-                .build()?;
-            return Ok(Planned {
-                histograms: false,
-                plan,
-                label_names,
-                marked: false,
-            });
-        }
-        let maxt = params.at_ms.unwrap_or(params.start_ms) - params.offset_ms;
-        let window = matrix::Window {
-            mint: maxt - params.window_ms,
-            maxt,
+        let (builder, label_names, histograms) = self.scan(vs, hints).await?;
+        // Both walk the series' chunks in order, as a range function does:
+        // chunks may overlap, and `extendFloats` reads samples just outside
+        // the window, which may lie in another one. It fails on a histogram
+        // there, which only the samples can tell.
+        let kernel = match boundary {
+            Some(boundary) => Kernel::Range(RangeOp::Extend(boundary)),
+            None => Kernel::Samples,
         };
-        let plan = builder
-            .project(vec![
-                col(LABELS),
-                matrix::call(col(SAMPLES), window).alias(SAMPLES),
-                col(BLOCK_START),
-                col(BLOCK_END),
-            ])?
+        let histograms = histograms && kernel.answers_histograms();
+        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
+        let plan = LogicalPlanBuilder::from(eval)
+            .project(with_histograms(canonical(col(LABELS)), histograms))?
             .build()?;
         Ok(Planned {
-            histograms: false,
+            histograms,
             plan,
             label_names,
             marked: false,
@@ -2362,34 +2333,6 @@ mod tests {
             Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
                 Arc::new(Schema::new(fields)),
             )))
-        }
-    }
-
-    /// An operator that cannot read histograms must be refused them instead
-    /// of answering from the floats beside them.
-    #[tokio::test]
-    async fn an_operator_that_cannot_read_histograms_is_refused_them() {
-        let ctx = SessionContext::new();
-        let range = RangeQuery::new(0, 60_000, 30_000);
-        let source = Histograms(crate::histogram::histograms_type());
-        for query in [
-            "rate(x[5m] smoothed)",
-            "changes(x[5m] anchored)",
-            "x smoothed",
-            "sum(x smoothed)",
-            "x + (x smoothed)",
-        ] {
-            let expr = promql_parser::Parser::new(promql_parser::ParserOptions::all())
-                .parse_expr(query)
-                .expect("query parses");
-            let planned = plan(&ctx.state(), &source, &expr, &range, true).await;
-            let Err(e) = planned else {
-                panic!("{query} planned");
-            };
-            assert!(
-                matches!(&e, EngineError::Unsupported(m) if m.contains("native histograms")),
-                "{query}: {e:?}"
-            );
         }
     }
 

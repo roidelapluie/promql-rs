@@ -259,7 +259,7 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
         histograms: input_schema
             .index_of(HISTOGRAMS)
             .ok()
-            .and_then(|_| exec.kernel.histogram_use()),
+            .map(|_| exec.kernel.histogram_use()),
         merged: None,
         schema: exec.schema(),
         fields,

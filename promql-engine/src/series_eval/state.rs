@@ -267,6 +267,11 @@ impl SeriesFold {
             .is_none_or(|iterator| iterator.close_budgeted(context, budget, Folded { out, fold }))
     }
 
+    /// See [`BufferedSeriesIterator::passed`].
+    pub(crate) fn passed(&self) -> Option<i64> {
+        self.iterator.as_ref()?.passed()
+    }
+
     /// See [`BufferedSeriesIterator::live`].
     pub(crate) fn live(&self) -> &[f64] {
         self.iterator.as_ref().map_or(&[], |it| it.live())

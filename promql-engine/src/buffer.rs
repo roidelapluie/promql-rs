@@ -82,6 +82,9 @@ pub(crate) enum Kernel {
     Selector(Pick),
     /// Window fold: ordinary range functions and `predict_linear`.
     Range(RangeOp),
+    /// A bare range selector as an instant query's result: `matrixSelector`.
+    /// The samples of the only window there is, under their own timestamps.
+    Samples,
 }
 
 /// What a kernel needs of the native histograms in a selection. It walks the
@@ -95,15 +98,16 @@ pub(crate) enum HistogramUse {
     Pick,
     /// It computes a sample from its window, a histogram where `answers`.
     Fold { answers: bool },
+    /// It fails on one it would read, and walks the floats as they are.
+    Refuse,
 }
 
 impl Kernel {
-    /// `None` for a kernel that cannot read histograms.
-    pub(crate) fn histogram_use(self) -> Option<HistogramUse> {
-        Some(match self {
-            Kernel::Selector(Pick::Value) => HistogramUse::Pick,
+    pub(crate) fn histogram_use(self) -> HistogramUse {
+        match self {
+            Kernel::Selector(Pick::Value) | Kernel::Samples => HistogramUse::Pick,
             Kernel::Selector(Pick::Timestamp) => HistogramUse::Presence,
-            Kernel::Range(RangeOp::Func(func)) => match func {
+            Kernel::Range(RangeOp::Func(func) | RangeOp::Bounded(func, _)) => match func {
                 Func::CountOverTime | Func::PresentOverTime => HistogramUse::Presence,
                 Func::LastOverTime => HistogramUse::Pick,
                 Func::Rate
@@ -122,17 +126,16 @@ impl Kernel {
                 | Func::Deriv => HistogramUse::Fold { answers: false },
             },
             Kernel::Range(RangeOp::PredictLinear(_)) => HistogramUse::Fold { answers: false },
-            Kernel::Range(RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_)) => {
-                return None
-            }
-        })
+            Kernel::Range(RangeOp::Smooth) => HistogramUse::Fold { answers: true },
+            Kernel::Range(RangeOp::Extend(_)) => HistogramUse::Refuse,
+        }
     }
 
     /// Whether it may answer with a histogram, given a selection of some.
     pub(crate) fn answers_histograms(self) -> bool {
         matches!(
             self.histogram_use(),
-            Some(HistogramUse::Pick | HistogramUse::Fold { answers: true })
+            HistogramUse::Pick | HistogramUse::Fold { answers: true }
         )
     }
 }
@@ -193,12 +196,17 @@ pub(crate) struct BufferedSeriesIterator {
     state: SeriesState,
 }
 
-/// A one-step selector needs neither history nor a sweep. Keeping these
-/// owners exclusive avoids adding a candidate to every range window.
+/// A one-step selector and a bare range selector need neither history nor a
+/// sweep. Keeping these owners exclusive avoids adding a candidate to every
+/// range window.
 enum SeriesState {
     Window(WindowBuffer),
     Candidate {
         sample: Option<(i64, f64)>,
+        last_t: Option<i64>,
+    },
+    /// Every sample is an answer as it arrives.
+    Samples {
         last_t: Option<i64>,
     },
 }
@@ -229,6 +237,9 @@ impl BufferedSeriesIterator {
                 sample: None,
                 last_t: None,
             }
+        } else if context.kernel() == Kernel::Samples {
+            debug_assert!(context.steps() <= 1);
+            SeriesState::Samples { last_t: None }
         } else {
             SeriesState::Window(WindowBuffer::new(context))
         };
@@ -304,6 +315,34 @@ impl BufferedSeriesIterator {
                     *sample = Some((ts[hi - 1], vs[hi - 1]));
                 }
             }
+            SeriesState::Samples { last_t } => {
+                if !cursor.started {
+                    if !budget.take() {
+                        return false;
+                    }
+                    cursor.position = last_t.map_or(0, |last| ts.partition_point(|t| *t <= last));
+                    cursor.started = true;
+                }
+                if context.steps() > 0 {
+                    let p = context.params();
+                    let at = p.at_ms.unwrap_or(p.start_ms);
+                    let (start, end) = (p.read_start(at), p.read_end(at));
+                    let from = &mut cursor.position;
+                    *from += ts[*from..].partition_point(|t| *t <= start);
+                    let until = *from + ts[*from..].partition_point(|t| *t <= end);
+                    while *from < until {
+                        if !budget.take() {
+                            return false;
+                        }
+                        if !is_stale(vs[*from]) {
+                            answers.push(ts[*from], vs[*from]);
+                        }
+                        *from += 1;
+                    }
+                }
+                // As above, the whole chunk claims overlap.
+                *last_t = (*last_t).max(ts.last().copied());
+            }
         }
         true
     }
@@ -342,8 +381,18 @@ impl BufferedSeriesIterator {
                 }
                 *last_t = None;
             }
+            SeriesState::Samples { last_t } => *last_t = None,
         }
         true
+    }
+
+    /// The timestamp the chunks pushed so far have passed: a later one's
+    /// samples up to it are skipped.
+    pub(crate) fn passed(&self) -> Option<i64> {
+        match &self.state {
+            SeriesState::Window(w) => w.last_t,
+            SeriesState::Candidate { last_t, .. } | SeriesState::Samples { last_t } => *last_t,
+        }
     }
 
     /// The value of the only buffered sample a later step can still pick,
@@ -353,12 +402,13 @@ impl BufferedSeriesIterator {
     pub(crate) fn latest(&self, context: &EvalContext) -> Option<f64> {
         debug_assert!(!matches!(
             context.kernel().histogram_use(),
-            None | Some(HistogramUse::Fold { .. })
+            HistogramUse::Fold { .. } | HistogramUse::Refuse
         ));
         match &self.state {
             SeriesState::Window(w) if w.next_step >= context.steps() => None,
             SeriesState::Window(w) => w.vs.last().copied(),
             SeriesState::Candidate { sample, .. } => sample.map(|(_, v)| v),
+            SeriesState::Samples { .. } => None,
         }
     }
 
@@ -367,7 +417,7 @@ impl BufferedSeriesIterator {
     pub(crate) fn live(&self) -> &[f64] {
         match &self.state {
             SeriesState::Window(w) => &w.vs[w.lo - w.base..],
-            SeriesState::Candidate { .. } => &[],
+            SeriesState::Candidate { .. } | SeriesState::Samples { .. } => &[],
         }
     }
 
@@ -375,7 +425,7 @@ impl BufferedSeriesIterator {
         std::mem::size_of::<Self>()
             + match &self.state {
                 SeriesState::Window(window) => window.heap_size(),
-                SeriesState::Candidate { .. } => 0,
+                SeriesState::Candidate { .. } | SeriesState::Samples { .. } => 0,
             }
     }
 }
@@ -384,7 +434,7 @@ impl WindowBuffer {
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) if !context.ordinals => Sweep::new(func),
-            Kernel::Range(_) | Kernel::Selector(_) => None,
+            Kernel::Range(_) | Kernel::Selector(_) | Kernel::Samples => None,
         };
         Self {
             sweep,
@@ -577,9 +627,9 @@ impl WindowBuffer {
                 advance_predict_linear(self, context, ts, vs, seconds, budget, answers)
             }
             Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
-                let emit = |t, v| answers.push(t, v);
-                advance_extended(self, context, ts, vs, op, budget, emit)
+                advance_extended(self, context, ts, vs, op, budget, answers)
             }
+            Kernel::Samples => unreachable!("a bare range selector keeps no window"),
         }
     }
 
@@ -615,7 +665,7 @@ impl WindowBuffer {
                 self.ts.extend_from_slice(ts);
                 self.vs.extend_from_slice(vs);
             }
-            Kernel::Range(_) => {
+            Kernel::Range(_) | Kernel::Samples => {
                 for (&t, &v) in ts.iter().zip(vs) {
                     if !is_stale(v) {
                         self.ts.push(t);
@@ -1103,6 +1153,10 @@ mod tests {
                             step,
                         )
                     }
+                    Kernel::Samples => {
+                        let samples = ts[a..b].iter().copied().zip(vs[a..b].iter().copied());
+                        return samples.filter(|(_, v)| !is_stale(*v)).collect();
+                    }
                     Kernel::Range(op) => {
                         let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
                             .iter()
@@ -1113,7 +1167,7 @@ mod tests {
                         let mut points = Vec::new();
                         crate::extended::evaluate(
                             op,
-                            &crate::extended::Window {
+                            &crate::range::Window {
                                 ts: &ts,
                                 vs: &vs,
                                 range_start: end - p.window_ms,
@@ -1121,6 +1175,7 @@ mod tests {
                                 range_ms: p.window_ms,
                             },
                             step,
+                            &mut WorkBudget::new(usize::MAX),
                             &mut |t, v| points.push((t, v)),
                         );
                         return points;
@@ -1215,6 +1270,37 @@ mod tests {
                             &format!("{op:?} {p:?} k={k} units={units}"),
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// A bare range selector answers as samples arrive, so a budget may end
+    /// anywhere in a row.
+    #[test]
+    fn a_bare_range_selector_matches_a_fresh_window_bitwise() {
+        let (ts, vs) = a_rough_series();
+        for (end, at_ms, offset_ms) in [(6 * M, None, 0), (M, Some(6 * M), 0), (8 * M, None, M)] {
+            let p = Params {
+                start_ms: end,
+                end_ms: end,
+                step_ms: M,
+                window_ms: 4 * M,
+                offset_ms,
+                at_ms,
+                reach: Reach::NONE,
+            };
+            let expected = fresh(Kernel::Samples, p, &ts, &vs);
+            assert!(expected.len() > 2, "{p:?}");
+            for units in [1, 2, 7, 8192] {
+                for k in [1, 2, 5, 64] {
+                    let mut chunks = split(&ts, &vs, k);
+                    // What the first chunk has passed loses to it.
+                    let repeated = chunks[0];
+                    let nines = vec![9.0; repeated.0.len()];
+                    chunks.insert(1, (repeated.0, &nines));
+                    let got = budgeted(Kernel::Samples, p, &chunks, units);
+                    assert_bits(&got, &expected, &format!("{p:?} k={k} units={units}"));
                 }
             }
         }

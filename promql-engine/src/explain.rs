@@ -424,7 +424,7 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
     let window = Duration::from_millis(p.window_ms).ok()?;
     let mut samples = match eval.kernel {
         Kernel::Selector(_) | Kernel::Range(RangeOp::Smooth) => series::SAMPLES.to_string(),
-        Kernel::Range(_) => format!("{}[{window}]", series::SAMPLES),
+        Kernel::Range(_) | Kernel::Samples => format!("{}[{window}]", series::SAMPLES),
     };
     push_offset_and_at(&mut samples, p.offset_ms, p.at_ms)?;
     // The modifier as PromQL writes it, after `offset` and `@`.
@@ -458,7 +458,7 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
             "vector_selector({samples}, {}..{} step {step}, lookback {window})",
             p.start_ms, p.end_ms,
         ),
-        Kernel::Range(RangeOp::Extend(_)) => format!(
+        Kernel::Range(RangeOp::Extend(_)) | Kernel::Samples => format!(
             "matrix_selector({samples}, {}..{} step {step})",
             p.start_ms, p.end_ms,
         ),

@@ -27,9 +27,6 @@
 //! A stale
 //! marker is a histogram whose `sum` is StaleNaN, as upstream marks one, so
 //! `sum` must keep its exact bits. Nothing is nullable.
-//!
-//! Planning an operator that cannot read the column over a selection that
-//! carries it fails rather than answering from the floats alone.
 
 use std::ops::Range;
 use std::sync::Arc;
