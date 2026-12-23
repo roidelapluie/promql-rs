@@ -141,7 +141,8 @@ source may decide on the column from metadata, before it reads a sample, and
 then declare one that turns out empty. The schema alone then decides how the
 query runs: on the slower histogram path, with an operator that lacks histogram
 support refusing the selection, and `label_replace` and `label_join` failing at
-once on series they give one label set, which `count` over floats alone counts.
+once on series they give one label set if these share an evaluation timestamp,
+which `count` over floats alone counts.
 
 Columns bind by name, so sources may reorder them and supply extra columns.
 Evaluation binds `labels`, `samples`, both edges and `series_id`; it emits the
