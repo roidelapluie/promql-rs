@@ -46,8 +46,8 @@ fn a_trim_of_native_histograms() {
     assert_snapshot!("a_trim_of_native_histograms", case.plan(query), query);
 }
 
-/// No operand has histograms, so the pairing is the one of floats, which has
-/// no answer to a trim.
+/// No operand has histograms, and the pairing is still the one that knows of
+/// both kinds, which holds the rows it is given and not a grid of steps.
 #[test]
 fn a_trim_between_two_vectors_of_floats() {
     let case = Case::new(RANGE, &[r#"a{pod="1"} 0"#, r#"b{pod="1"} 0"#]);

@@ -3358,6 +3358,29 @@ mod tests {
         );
     }
 
+    /// A pair of floats is no match for a trim, so two series on the many side
+    /// are no error. Two on the other side are.
+    #[test]
+    fn floats_do_not_match_under_a_trim() {
+        let a = lset("requests", "", "a", "");
+        let b = lset("retries", "", "a", "");
+        let c = lset("errors", "", "a", "");
+        for op in [Op::TrimUpper, Op::TrimLower] {
+            let mut many = plain(op);
+            many.absorb(LHS, &a, &[0], &[1.0]).unwrap();
+            many.absorb(LHS, &b, &[0], &[2.0]).unwrap();
+            many.absorb(RHS, &c, &[0], &[3.0]).unwrap();
+            assert!(pairs_of(many.evaluate().unwrap()).is_empty());
+
+            let mut right = plain(op);
+            right.absorb(LHS, &c, &[0], &[1.0]).unwrap();
+            right.absorb(RHS, &a, &[0], &[2.0]).unwrap();
+            right.absorb(RHS, &b, &[0], &[3.0]).unwrap();
+            let err = right.evaluate().unwrap_err().to_string();
+            assert!(err.contains("found duplicate series"), "{err}");
+        }
+    }
+
     /// Two series on the same side of one match group are the two
     /// matching errors, and only where their samples meet at a step.
     #[test]

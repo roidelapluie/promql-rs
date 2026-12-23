@@ -1541,7 +1541,9 @@ impl Planner<'_> {
         };
         let lhs = self.expr(&b.lhs, side(lhs_reads)).await?;
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
-        let with_histograms = lhs.histograms || rhs.histograms;
+        // Two floats have no answer to a trim. The pairing of floats would keep
+        // a grid of steps per group to find none.
+        let with_histograms = lhs.histograms || rhs.histograms || op.is_trim();
         let histograms =
             binary::histograms::answers(op, return_bool, lhs.histograms, rhs.histograms);
         // The `on` labels join the schema even where neither side
