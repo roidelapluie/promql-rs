@@ -178,8 +178,9 @@ upstream on samples hinted as gauges. Upstream then drops the buckets while it
 reads (`SkipHistogramBuckets`). `HistogramStatsIterator` looks for resets before
 it drops them, except in a sample that already has a hint, and a gauge hint makes
 `DetectReset` compare what is left. A reset that shows only in the buckets is
-missed there. Here the buckets are always read, so the answer is the count of
-what `rate` returns on its own. This is deliberate.
+missed there. Here the buckets are always read, so the answer is the count or
+the sum of the histogram that the range function returns on its own. This is
+deliberate.
 
 `offset` and `@` move window ends, which determine the answering block. Under
 `@`, every step shares one pinned sample window, so one block answers the
@@ -292,7 +293,10 @@ signature and `group_left` labels, since it drops the rest itself. A marking
 call whose input carries none of those drops the metadata at once. Vector-vector arithmetic drops it at once (`changesMetricSchema`), and
 other vector-vector results carry `DropName: returnBool`. `sum by (__name__)`
 keeps the mark if any member with a sample had it, over the whole row rather
-than per step. `label_replace` and `label_join` writing `__name__` clear it.
+than per step. So does the merge of `label_replace` over histograms, where
+upstream keeps the mark of the first series: if series that disagree about it
+take turns under one label set, the name can go in one block and stay in another.
+`label_replace` and `label_join` writing `__name__` clear it.
 Otherwise a `promql_drop_name` projection over the root, above a root sort,
 applies the cleanup and leaves an empty `__name__` field, which the shape
 reads as absent. Only a root sort is planned: a nested one orders nothing.
