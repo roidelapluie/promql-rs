@@ -161,6 +161,35 @@ fn expressions_print_as_upstream_prints_them() {
     }
 }
 
+/// The words are upstream's names for the tokens, not a spelling of them.
+#[test]
+fn trim_operators_are_spelled_in_symbols() {
+    for (input, op, out) in [
+        ("h</2", ItemType::TrimUpper, "h </ 2"),
+        ("h>/-2", ItemType::TrimLower, "h >/ -2"),
+        (
+            "h >/ on (pod) group_left (zone) x",
+            ItemType::TrimLower,
+            "h >/ on (pod) group_left (zone) x",
+        ),
+        // They bind as the comparisons do.
+        ("h </ 1 + 2 >/ 3", ItemType::TrimLower, "h </ 1 + 2 >/ 3"),
+    ] {
+        let Ok(Expr::Binary(b)) = parser().parse_expr(input) else {
+            panic!("{input} is a binary expression")
+        };
+        assert_eq!(b.op, op, "{input}");
+        assert_eq!(printed(input), out);
+    }
+    for name in ["trim_upper", "trim_lower"] {
+        assert!(matches!(
+            parser().parse_expr(name),
+            Ok(Expr::VectorSelector(vs)) if vs.name == name
+        ));
+        assert!(parser().parse_expr(&format!("h {name} 2")).is_err());
+    }
+}
+
 /// Upstream keeps `-5m` a unary minus; this grammar folds the sign into the
 /// duration literal, and Go's `model.Duration` would print it empty. Each
 /// output here is what upstream's `String()` prints for the same input.
@@ -681,8 +710,8 @@ fn every_promqltest_query_round_trips() {
         "only {evals} evals found in {}",
         dir.display()
     );
-    // The rest use grammar this parser lacks: `bitand`, the trim operators,
-    // `@ 100s`, `step()`. A drop here means the eval lines were misread.
+    // The rest use grammar this parser lacks: `bitand`, `@ 100s`, `step()`.
+    // A drop here means the eval lines were misread.
     assert!(
         checked * 100 >= evals * 85,
         "only {checked} of {evals} queries parsed"

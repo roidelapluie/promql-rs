@@ -15,7 +15,8 @@
 //! the group can tell.
 //!
 //! `promql_histogram_scale` and `promql_presence` serve the operators: a
-//! histogram times a float, and whether there is a sample of either kind.
+//! histogram scaled by a float or cut at one, and whether there is a sample of
+//! either kind.
 //!
 //! A group is a flat list of points, sorted when it is emitted. The points of
 //! one series ascend, so that is a merge of a few runs, and merging partial
@@ -298,7 +299,8 @@ fn values(histograms: &ArrayRef, bound: Bound) -> Result<ListArray> {
 }
 
 /// `promql_histogram_scale(histograms, '*', scalar)`: every histogram times or
-/// divided by a float, without the buckets that leaves empty.
+/// divided by a float, without the buckets that leaves empty, or for `</` and
+/// `>/` what [`FloatHistogram::trim_buckets`] keeps of it.
 pub fn scale(op: binary::Op, scalar: f64) -> Expr {
     scale_udf().call(vec![col(HISTOGRAMS), lit(op.as_str()), lit(scalar)])
 }
@@ -356,6 +358,12 @@ impl ScalarUDFImpl for Scale {
                 },
                 "/" => |h, by| {
                     h.div(by).compact(0);
+                },
+                "</" => |h, at| {
+                    h.trim_buckets(at, true);
+                },
+                ">/" => |h, at| {
+                    h.trim_buckets(at, false);
                 },
                 NEGATE => |h, by| {
                     h.mul(by);

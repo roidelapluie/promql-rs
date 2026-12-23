@@ -344,8 +344,8 @@ fn selects<'a>(query: &str, series: impl IntoIterator<Item = &'a Option<Labels>>
     }
     let Ok(expr) = promql_parser::Parser::new(ParserOptions::all()).parse_expr(query) else {
         // No selectors to match, so fall back to the names it mentions.
-        // The histogram trim operators `</` and `>/` do not parse yet, and
-        // without this their evals would read as core failures.
+        // The bitwise operators do not parse yet, and without this their
+        // evals over histograms would read as core failures.
         let names: Vec<&str> = series
             .iter()
             .filter_map(|l| l.as_ref()?.get(METRIC_NAME).map(String::as_str))

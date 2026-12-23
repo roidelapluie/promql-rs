@@ -83,6 +83,10 @@ pub(crate) fn time(ts_ms: i64) -> f64 {
 /// them here would drift.
 fn binop(op: ItemType, lhs: f64, rhs: f64) -> Result<f64, EngineError> {
     match crate::binary::Op::from_token(op) {
+        // Upstream parses it and panics on it here.
+        Some(trim) if trim.is_trim() => Err(EngineError::Query(format!(
+            "operator \"{op}\" not allowed for Scalar operations"
+        ))),
         Some(op) => Ok(op
             .value(lhs, rhs, true)
             .expect("bool keeps every comparison")),
@@ -159,6 +163,16 @@ mod tests {
         ] {
             assert_eq!(value(query), want, "{query}");
         }
+    }
+
+    /// Upstream parses it, and panics on it in `scalarBinop`.
+    #[test]
+    fn a_scalar_cannot_be_trimmed() {
+        let expr = promql_parser::parse_expr("1 </ 2").unwrap();
+        assert!(matches!(
+            fold(&expr, 0),
+            Err(EngineError::Query(m)) if m == r#"operator "</" not allowed for Scalar operations"#
+        ));
     }
 
     /// The one scalar that is not constant.

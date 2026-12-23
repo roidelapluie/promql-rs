@@ -285,7 +285,7 @@ becomes the reserved label `__promql_drop_name__` (`"1"` or `""`) in the
 `labels` struct, which every operator that copies labels carries without a
 new column. Stores never see it.
 
-Functions, unary minus, vector-scalar operators and `bool` comparisons mark.
+Functions, unary minus, vector-scalar arithmetic and `bool` comparisons mark.
 The planner passes down which metadata labels the operators above can still
 read: none at the root or under `absent`, the `by` labels, `__type__` and
 `__unit__` under `without` unless listed, and for arithmetic only its match
@@ -377,7 +377,10 @@ not a numerical expectation change.
 
 Native histograms are read by selectors, range functions, the `histogram_*`
 functions, `sum`, `avg` and the binary operators; what upstream drops them from
-drops them here. `anchored` and `smoothed` selectors and bare range selectors
+drops them here. The trim operators `</` and `>/` answer only for a histogram on
+the left of a float and keep its name; between vectors they are always planned
+over both kinds of samples, because a pair they do not answer is no match.
+`anchored` and `smoothed` selectors and bare range selectors
 refuse a selection that holds them. Series crossing partitions would
 require a distributed merge. This work adds neither aggregation fusion,
 cardinality tables nor runtime source validators.

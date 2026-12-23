@@ -43,7 +43,7 @@ pub fn answers(op: Op, return_bool: bool, lhs: bool, rhs: bool) -> bool {
     match op {
         Op::Add | Op::Sub => lhs && rhs,
         Op::Mul | Op::Or => lhs || rhs,
-        Op::Div | Op::And | Op::Unless => lhs,
+        Op::Div | Op::TrimUpper | Op::TrimLower | Op::And | Op::Unless => lhs,
         Op::Eql | Op::Neq => lhs && rhs && !return_bool,
         _ => false,
     }
@@ -74,6 +74,11 @@ fn combine(
         Combined::Sample(Payload::Histogram(h))
     };
     Ok(match (lhs, rhs) {
+        (Payload::Histogram(mut h), Payload::Float(at)) if op.is_trim() => {
+            h.trim_buckets(at, op == Op::TrimUpper);
+            Combined::Sample(Payload::Histogram(h))
+        }
+        _ if op.is_trim() => Combined::Unmatched,
         (Payload::Float(l), Payload::Float(r)) => match op.value(l, r, return_bool) {
             Some(v) => Combined::Sample(Payload::Float(v)),
             None => Combined::Filtered,
@@ -241,7 +246,7 @@ impl OneSide {
         let (to_floats, to_histograms) = match op {
             Op::Add | Op::Sub => (false, true),
             Op::Mul => (true, false),
-            Op::Div => (side == LHS, false),
+            Op::Div | Op::TrimUpper | Op::TrimLower => (side == LHS, false),
             // An upper bound: which ones are equal is not known yet.
             Op::Eql | Op::Neq => (false, side == LHS && !return_bool),
             _ => (false, false),
@@ -964,6 +969,20 @@ mod tests {
         // neither.
         assert!(charged(Op::Mul, Card::ManyToOne) < answers / 10);
         assert!(charged(Op::Div, Card::ManyToOne) < answers / 10);
+    }
+
+    /// Dividing and trimming answer with the histogram on the left, whichever
+    /// side it is, and only to a float.
+    #[test]
+    fn a_histogram_on_the_left_is_the_only_one_divided_or_trimmed() {
+        for op in [Op::Div, Op::TrimUpper, Op::TrimLower] {
+            assert!(OneSide::new(op, false, &Card::ManyToOne).is_none());
+            let one = OneSide::new(op, false, &Card::OneToMany).unwrap();
+            assert_eq!(
+                (one.side, one.to_floats, one.to_histograms),
+                (LHS, true, false)
+            );
+        }
     }
 
     /// Samples that share no step make no answer, whichever side comes first.

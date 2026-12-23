@@ -542,6 +542,69 @@ fn arithmetic_drops_empty_buckets_and_a_sign_keeps_them() {
     }
 }
 
+/// Only a histogram on the left of a float has an answer, whatever the shapes
+/// of the operands. `trim_buckets` is checked against upstream's numbers by
+/// the conformance corpus.
+#[test]
+fn a_trim_cuts_the_histogram_on_the_left_of_a_float() {
+    fn trimmed(p: &Point, at: f64, upper: bool) -> Option<Point> {
+        let nothing = |_| None;
+        either(p, nothing, |h| {
+            h.trim_buckets(at, upper);
+            true
+        })
+    }
+    assert_answers("x </ 1.5", |_, p| trimmed(p, 1.5, true));
+    assert_answers("x >/ 1.5", |_, p| trimmed(p, 1.5, false));
+    // No histogram of the fixture has a zero bucket, which would become NaN.
+    assert_answers("x </ NaN", |_, p| trimmed(p, f64::NAN, true));
+    let ranges = ranges();
+    let few = &[ranges[0], ranges[3]];
+    let two = "(count by (pod) (x) + 1)";
+    for matching in ["on (pod)", "on (pod) group_left ()"] {
+        let query = |op: &str| format!("x {op} {matching} {two}");
+        assert_answers_over(few, &query("</"), |_, p| trimmed(p, 2.0, true));
+        assert_answers_over(few, &query(">/"), |_, p| trimmed(p, 2.0, false));
+    }
+    let swapped = format!("{two} </ on (pod) x");
+    for query in ["1.5 </ x", "x </ x", &swapped] {
+        assert_answers_over(few, query, |_, _| None);
+    }
+}
+
+/// `changesMetricSchema` does not name the trims, so they keep `__name__`, and
+/// what they do not answer for is no match: two series on the many side are an
+/// error only once one of them is a histogram.
+#[test]
+fn a_trim_keeps_the_name_and_matches_only_what_it_answers() {
+    let source = |lines: &[&str]| {
+        let lines: Vec<_> = lines
+            .iter()
+            .map(|l| promql_parser::parse_series_desc(l).unwrap())
+            .collect();
+        MemorySeriesSource::from_descriptions(&lines, 1.0)
+    };
+    let range = RangeQuery::new(0, 0, 1);
+    let h = "h{} {{schema:0 sum:3 count:2 buckets:[1 1]}}";
+    let of_both = source(&[h, "h2{} {{schema:0 sum:3 count:2 buckets:[1 1]}}", "one 1"]);
+    for query in ["h </ 1", "h </ one"] {
+        let batches = engine(8192).range_query(&of_both, query, &range).unwrap();
+        let got = series::decode(&batches).unwrap();
+        assert_eq!(got.len(), 1, "{query}");
+        assert_eq!(got[0].label("__name__"), "h", "{query}");
+        assert_eq!(got[0].histograms()[0].1.count, 1.0, "{query}");
+    }
+    let many = r#"{__name__=~"h.*"} </ on () one"#;
+    let err = engine(8192).range_query(&of_both, many, &range);
+    assert!(err.unwrap_err().to_string().contains("multiple matches"));
+
+    let floats = source(&["h 3", "h2 3", "one 1"]);
+    for query in [many, "h </ 1", "h </ one"] {
+        let batches = engine(8192).range_query(&floats, query, &range).unwrap();
+        assert!(series::decode(&batches).unwrap().is_empty(), "{query}");
+    }
+}
+
 /// `Some` of what `of` makes of a float or of a histogram.
 fn either(
     p: &Point,

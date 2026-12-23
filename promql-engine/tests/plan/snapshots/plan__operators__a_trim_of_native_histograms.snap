@@ -1,0 +1,9 @@
+---
+source: promql-engine/tests/plan/operators.rs
+expression: latency </ 0.5
+---
+Projection: labels{__name__, instance} AS labels, promql_elementwise(binary_0.samples, Utf8("</"), Float64(0.5), Float64(NULL)) AS samples, block_start, block_end, promql_histogram_scale(binary_0.histograms, Utf8("</"), Float64(0.5)) AS histograms
+  SubqueryAlias: binary_0
+    Projection: labels, samples, block_start, block_end, histograms
+      SeriesEval: vector_selector(samples, 0..600000 step 30s, lookback 5m) per series per block
+        TableScan: latency

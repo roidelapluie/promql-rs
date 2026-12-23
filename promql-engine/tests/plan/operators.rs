@@ -30,6 +30,35 @@ fn a_scalar_on_the_left_of_a_vector() {
     assert_snapshot!("a_scalar_on_the_left_of_a_vector", case.plan(query), query);
 }
 
+/// A trim is the histograms' own function, and __name__ stays.
+#[test]
+fn a_trim_of_native_histograms() {
+    // The source declares histograms only where the range reaches one.
+    let case = Case::new(
+        Bounds {
+            start_ms: 0,
+            end_ms: 600_000,
+            step_ms: 30_000,
+        },
+        &[r#"latency{instance="a"} {{schema:0 sum:1 count:1 buckets:[1]}}"#],
+    );
+    let query = "latency </ 0.5";
+    assert_snapshot!("a_trim_of_native_histograms", case.plan(query), query);
+}
+
+/// No operand has histograms, but what a trim does not answer is not matched
+/// either, so the pairing is the one that knows of both kinds.
+#[test]
+fn a_trim_between_two_vectors_of_floats() {
+    let case = Case::new(RANGE, &[r#"a{pod="1"} 0"#, r#"b{pod="1"} 0"#]);
+    let query = "a >/ b";
+    assert_snapshot!(
+        "a_trim_between_two_vectors_of_floats",
+        case.plan(query),
+        query
+    );
+}
+
 /// A comparison without bool answers with the left sample as it stood,
 /// __name__ and all, and __name__ is the one label the match signature
 /// leaves out. So the aggregation answers with a series per name instead of

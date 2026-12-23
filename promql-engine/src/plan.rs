@@ -1446,8 +1446,9 @@ impl Planner<'_> {
         };
         // The other operators have no meaning between a histogram and a float,
         // and upstream leaves the histogram out.
-        let scales = op == binary::Op::Mul || op == binary::Op::Div && !swap;
-        let input = match scales {
+        let reads_histograms =
+            op == binary::Op::Mul || (op == binary::Op::Div || op.is_trim()) && !swap;
+        let input = match reads_histograms {
             true => self.expr(vector, above).await?,
             false => self.floats(vector, above).await?,
         };
@@ -1540,7 +1541,9 @@ impl Planner<'_> {
         };
         let lhs = self.expr(&b.lhs, side(lhs_reads)).await?;
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
-        let with_histograms = lhs.histograms || rhs.histograms;
+        // Two floats have no answer to a trim and do not match either, which
+        // only the matching of both kinds of samples can tell.
+        let with_histograms = lhs.histograms || rhs.histograms || op.is_trim();
         let histograms =
             binary::histograms::answers(op, return_bool, lhs.histograms, rhs.histograms);
         // The `on` labels join the schema even where neither side

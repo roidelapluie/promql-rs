@@ -10,7 +10,7 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
 
 **Core: 908 of 1056 evals pass (86.0%).**
 
-- Native histograms: 685 of 876 pass.
+- Native histograms: 795 of 876 pass.
 - Subqueries: 0 of 79 pass.
 - Experimental (flag-gated): 158 of 541 pass, run with every gate open and never in `SUPPORTED.toml`; `docs/feature-flags.md` lists the flags.
   - `promql-experimental-functions`: 13 of 282
@@ -18,7 +18,7 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 94 of 153
   - `promql-binop-fill-modifiers`: 49 of 49
 
-All but the flag-gated: **1593 of 2011 evals pass** (79.2%).
+All but the flag-gated: **1703 of 2011 evals pass** (84.7%).
 
 ## Core evals
 
@@ -174,7 +174,7 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | trig_functions | 21 | 0 | 0 | 0 | 21 (100%) | 21 of 21 (100%) | core green |
 | staleness | 17 | 0 | 0 | 0 | 17 (100%) | 17 of 17 (100%) | core green |
 | range_queries | 16 | 2 | 0 | 2 | 15 (94%) | 14 of 14 (100%) | core green |
-| native_histograms | 550 | 541 | 0 | 7 | 415 (75%) | 9 of 9 (100%) | core green |
+| native_histograms | 550 | 541 | 0 | 7 | 525 (95%) | 9 of 9 (100%) | core green |
 | duration_expression | 8 | 0 | 0 | 57 | 8 (100%) | 8 of 8 (100%) | core green |
 | collision | 2 | 0 | 0 | 0 | 2 (100%) | 2 of 2 (100%) | core green |
 | subquery | 41 | 2 | 37 | 0 | 2 (5%) | 2 of 2 (100%) | core green |

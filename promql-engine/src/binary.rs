@@ -106,6 +106,10 @@ pub enum Op {
     Lss,
     Gte,
     Lte,
+    /// `</`: the observations of a histogram up to a float.
+    TrimUpper,
+    /// `>/`: the observations of a histogram from a float up.
+    TrimLower,
     And,
     Or,
     Unless,
@@ -113,7 +117,7 @@ pub enum Op {
 
 impl Op {
     /// Every operator, for the round trips that have to name them all.
-    pub const ALL: [Op; 16] = [
+    pub const ALL: [Op; 18] = [
         Op::Add,
         Op::Sub,
         Op::Mul,
@@ -127,6 +131,8 @@ impl Op {
         Op::Lss,
         Op::Gte,
         Op::Lte,
+        Op::TrimUpper,
+        Op::TrimLower,
         Op::And,
         Op::Or,
         Op::Unless,
@@ -147,6 +153,8 @@ impl Op {
             ItemType::Lss => Op::Lss,
             ItemType::Gte => Op::Gte,
             ItemType::Lte => Op::Lte,
+            ItemType::TrimUpper => Op::TrimUpper,
+            ItemType::TrimLower => Op::TrimLower,
             ItemType::Land => Op::And,
             ItemType::Lor => Op::Or,
             ItemType::Lunless => Op::Unless,
@@ -169,6 +177,8 @@ impl Op {
             Op::Lss => "<",
             Op::Gte => ">=",
             Op::Lte => "<=",
+            Op::TrimUpper => "</",
+            Op::TrimLower => ">/",
             Op::And => "and",
             Op::Or => "or",
             Op::Unless => "unless",
@@ -192,6 +202,12 @@ impl Op {
         )
     }
 
+    /// The operators that cut a histogram at a float. No other pair of
+    /// operands has an answer.
+    pub fn is_trim(&self) -> bool {
+        matches!(self, Op::TrimUpper | Op::TrimLower)
+    }
+
     /// Whether the result stops being the metric it was computed from.
     ///
     /// Upstream's `changesMetricSchema` (`promql/engine.go:4208` at
@@ -205,9 +221,10 @@ impl Op {
 
     /// Upstream's `changesMetricSchema`: the arithmetic operators, whose
     /// `VectorBinop` result loses its metadata labels at once, not later.
-    /// A set operator hands a sample back untouched.
+    /// A set operator hands a sample back untouched, and upstream counts a
+    /// trimmed histogram as the metric it was.
     pub fn changes_metric_schema(&self) -> bool {
-        !self.is_set() && !self.is_comparison()
+        !self.is_set() && !self.is_comparison() && !self.is_trim()
     }
 
     /// One pair of floats, upstream's `vectorElemBinop` with the
@@ -219,9 +236,13 @@ impl Op {
     /// that yields an infinity or a NaN is IEEE in both languages, so
     /// none of these needs a Go-shaped wrapper the way `clamp`'s
     /// `math.Min` did. A NaN compares false to everything, in Go and in
-    /// Rust alike, so it is simply filtered away.
+    /// Rust alike, so it is simply filtered away. A trim has no answer for
+    /// two floats.
     pub fn value(&self, lhs: f64, rhs: f64, return_bool: bool) -> Option<f64> {
         debug_assert!(!self.is_set(), "a set operator never combines two values");
+        if self.is_trim() {
+            return None;
+        }
         if !self.is_comparison() {
             return Some(match self {
                 Op::Add => lhs + rhs,
@@ -297,6 +318,7 @@ impl Op {
             Op::Lss => holds(lhs, rhs, |l, r| l < r),
             Op::Gte => holds(lhs, rhs, |l, r| l >= r),
             Op::Lte => holds(lhs, rhs, |l, r| l <= r),
+            Op::TrimUpper | Op::TrimLower => holds(lhs, rhs, |_, _| false),
             Op::And | Op::Or | Op::Unless => {
                 return Err(DataFusionError::Internal(format!(
                     "{NAME}: {} keeps samples and computes no value",
@@ -3191,8 +3213,9 @@ mod tests {
         assert!(Op::Atan2.drops_metric_name(false));
         assert!(!Op::Gtr.drops_metric_name(false));
         assert!(Op::Gtr.drops_metric_name(true));
-        // A set operator hands the sample back as it came, name and all.
-        for op in [Op::And, Op::Or, Op::Unless] {
+        // A set operator hands the sample back as it came, name and all, and
+        // a trimmed histogram keeps its name too.
+        for op in [Op::And, Op::Or, Op::Unless, Op::TrimUpper, Op::TrimLower] {
             assert!(!op.drops_metric_name(false), "{}", op.as_str());
         }
     }
@@ -3212,6 +3235,7 @@ mod tests {
         assert_eq!(Op::from_token(ItemType::Lunless), Some(Op::Unless));
         assert_eq!(parse_literal("and"), Some((Op::And, false)));
         assert_eq!(parse_literal("and bool"), None);
+        assert_eq!(parse_literal("</ bool"), None);
         // `bool` belongs to a comparison and to nothing else, so a plan
         // that spells it anywhere else is not one this wrote.
         assert_eq!(parse_literal("+ bool"), None);
@@ -3698,7 +3722,7 @@ mod tests {
                     assert_eq!(bits(values.value(i)), bits(want), "{what}");
                 }
                 Computed::Holds(holds) => {
-                    assert!(op.is_comparison() && !return_bool, "{what}");
+                    assert!(op.is_trim() || op.is_comparison() && !return_bool, "{what}");
                     assert_eq!(holds.value(i), want.is_some(), "{what}");
                 }
             }

@@ -1445,7 +1445,7 @@ mod tests {
                             scalar_binop_by_hand(&input, bound.unwrap()),
                             "{what}"
                         );
-                        if op.is_comparison() && !return_bool {
+                        if op.is_trim() || op.is_comparison() && !return_bool {
                             continue;
                         }
                         assert_eq!(out.offsets(), input.offsets(), "{what}");
@@ -1488,7 +1488,8 @@ mod tests {
                                 "{bound:?}"
                             );
                             assert_eq!(out.offsets()[0], 0);
-                            let expected_len = if op.is_comparison() && !return_bool {
+                            let expected_len = if op.is_trim() || op.is_comparison() && !return_bool
+                            {
                                 rows_of(&out).concat().len()
                             } else {
                                 covered as usize
