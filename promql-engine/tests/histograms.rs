@@ -252,6 +252,42 @@ fn a_selection_of_floats_carries_no_histograms_column() {
     }
 }
 
+/// A store may hold a NaN zero threshold from before it was refused. The
+/// query fails; it used to never end.
+#[test]
+fn arithmetic_on_a_nan_zero_threshold_fails_the_query() {
+    let h = |count| FloatHistogram {
+        zero_threshold: f64::NAN,
+        zero_count: count,
+        count,
+        ..FloatHistogram::default()
+    };
+    let series = Series::new(&[("__name__", "x")], vec![], vec![])
+        .and_then(|s| s.with_histograms(vec![(0, h(1.0)), (30_000, h(2.0))]))
+        .unwrap();
+    let source = MemorySeriesSource::try_new(vec![series]).unwrap();
+    for query in [
+        "x + x",
+        "x - x",
+        "rate(x[2m])",
+        "idelta(x[2m])",
+        "sum_over_time(x[2m])",
+        "avg_over_time(x[2m])",
+        r#"sum(x or label_replace(x, "a", "b", "", ""))"#,
+        r#"avg(x or label_replace(x, "a", "b", "", ""))"#,
+    ] {
+        let refused = engine(8192).instant_query(&source, query, 30_000);
+        let error = refused.expect_err(query).to_string();
+        assert!(
+            error.contains("zero threshold must not be NaN"),
+            "{query}: {error}"
+        );
+    }
+    // One histogram needs no common threshold.
+    let alone = engine(8192).instant_query(&source, "sum(x)", 30_000);
+    assert!(alone.is_ok());
+}
+
 /// The column is for the histograms handed over, not for those the series
 /// holds elsewhere: with it, a query over floats would be refused.
 #[test]

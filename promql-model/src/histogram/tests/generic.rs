@@ -136,3 +136,41 @@ fn error_messages_match_go() {
         "observation count is  -1.5: histogram's observation count is negative"
     );
 }
+
+/// Upstream loops forever at the pinned commit; prometheus#21016 fixes it.
+#[test]
+fn a_nan_zero_threshold_is_an_error_that_changes_nothing() {
+    let histogram = |zero_threshold, counter_reset_hint| FloatHistogram {
+        zero_threshold,
+        counter_reset_hint,
+        zero_count: 1.0,
+        count: 3.0,
+        sum: 10.0,
+        positive_spans: vec![Span {
+            offset: 0,
+            length: 1,
+        }],
+        positive_buckets: vec![2.0],
+        ..FloatHistogram::default()
+    };
+    let nan = histogram(f64::NAN, CounterResetHint::CounterReset);
+    assert_eq!(nan.validate(), Err(HistogramError::ZeroThresholdNaN));
+
+    for (a, b) in [(f64::NAN, 0.001), (0.001, f64::NAN), (f64::NAN, f64::NAN)] {
+        let mut h = histogram(a, CounterResetHint::CounterReset);
+        let other = histogram(b, CounterResetHint::NotCounterReset);
+        // NaN is not equal to itself, so compare the formatted histograms.
+        let before = format!("{h:?}");
+        assert!(h
+            .add(&other)
+            .unwrap_err()
+            .is(&HistogramError::ZeroThresholdNaN));
+        assert!(h
+            .sub(&other)
+            .unwrap_err()
+            .is(&HistogramError::ZeroThresholdNaN));
+        let kahan = h.kahan_add(&other, None).unwrap_err();
+        assert!(kahan.is(&HistogramError::ZeroThresholdNaN));
+        assert_eq!(format!("{h:?}"), before);
+    }
+}

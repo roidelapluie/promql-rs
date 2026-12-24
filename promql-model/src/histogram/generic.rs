@@ -64,6 +64,9 @@ pub enum HistogramError {
     CustomBucketsNegSpans,
     #[error("custom buckets: must not have negative buckets")]
     CustomBucketsNegBuckets,
+    /// Not at the pinned upstream commit: from prometheus#21016.
+    #[error("histogram zero threshold must not be NaN")]
+    ZeroThresholdNaN,
     #[error("histogram with exponential schema must not have custom bounds")]
     ExpSchemaCustomBounds,
     #[error(

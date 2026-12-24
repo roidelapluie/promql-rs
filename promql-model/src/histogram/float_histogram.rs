@@ -874,6 +874,9 @@ impl FloatHistogram {
                     HistogramError::NegativeBucketCount,
                 ));
             }
+            if self.zero_threshold.is_nan() {
+                return Err(HistogramError::ZeroThresholdNaN);
+            }
             if !self.custom_values.is_empty() {
                 return Err(HistogramError::ExpSchemaCustomBounds);
             }
@@ -1230,10 +1233,15 @@ impl FloatHistogram {
     }
 
     /// Port of upstream `FloatHistogram.checkSchemaAndBounds`: both
-    /// histograms are exponential or both use custom buckets.
+    /// histograms are exponential or both use custom buckets. Rejects NaN zero
+    /// thresholds too, as prometheus#21016 does: NaN equals no threshold, so
+    /// `reconcile_zero_buckets` would never end.
     fn check_schema_and_bounds(&self, other: &FloatHistogram) -> Result<(), HistogramError> {
         if self.uses_custom_buckets() != other.uses_custom_buckets() {
             return Err(HistogramError::IncompatibleSchema);
+        }
+        if self.zero_threshold.is_nan() || other.zero_threshold.is_nan() {
+            return Err(HistogramError::ZeroThresholdNaN);
         }
         Ok(())
     }
