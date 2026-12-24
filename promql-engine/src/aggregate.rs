@@ -58,9 +58,10 @@ use crate::series;
 
 pub const NAME: &str = "promql_aggregate";
 
-/// The aggregation operators this function implements. PromQL's others
-/// (`topk`, `quantile`, `count_values`, …) produce per-series or
-/// per-value output and get their own treatment later.
+/// The aggregation operators this function implements. `topk`, `bottomk` and
+/// `limitk` are in [`crate::aggregate_k`], `limit_ratio` in
+/// [`crate::limit_ratio`] and `quantile` in [`crate::aggregate_quantile`].
+/// There is no `count_values` yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Sum,
@@ -181,7 +182,7 @@ impl Grid {
         self.start_ms + index as i64 * self.step_ms
     }
 
-    fn index(&self, ts: i64) -> Result<usize> {
+    pub(crate) fn index(&self, ts: i64) -> Result<usize> {
         // Reachable from SQL with any timestamp, so a sample far enough
         // below the grid start to wrap `i64` is off the grid, not a panic.
         let off_grid = || {
@@ -228,7 +229,7 @@ impl Grid {
     /// Span-local writes can fail even when the global grid position is valid:
     /// a malformed SQL list may leave its endpoint-derived span before the
     /// timestamp walk encounters a later descending timestamp.
-    fn try_runs(
+    pub(crate) fn try_runs(
         &self,
         timestamps: &[i64],
         mut run: impl FnMut(usize, usize, usize) -> Result<()>,

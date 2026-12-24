@@ -258,18 +258,27 @@ fn reject_overlapping_timestamps(spans: &[&[i64]]) -> Result<(), EngineError> {
 /// the other not, the one without it continues with a later name, or ends.
 fn compare(columns: &[Vec<&StringViewArray>], x: (usize, usize), y: (usize, usize)) -> Ordering {
     let (a, b) = (&columns[x.0], &columns[y.0]);
-    let has_more = |c: &[&StringViewArray], row: usize, from: usize| {
-        c[from..].iter().any(|v| !v.value(row).is_empty())
-    };
-    for f in 0..a.len() {
-        let (va, vb) = (a[f].value(x.1), b[f].value(y.1));
+    compare_labels(a.len(), |f| a[f].value(x.1), |f| b[f].value(y.1))
+}
+
+/// [`compare`] of two label sets over the same `names` fields, given the value
+/// of each field.
+pub(crate) fn compare_labels<'a>(
+    names: usize,
+    a: impl Fn(usize) -> &'a str,
+    b: impl Fn(usize) -> &'a str,
+) -> Ordering {
+    let has_more =
+        |of: &dyn Fn(usize) -> &'a str, from: usize| (from..names).any(|f| !of(f).is_empty());
+    for f in 0..names {
+        let (va, vb) = (a(f), b(f));
         if va == vb {
             continue;
         }
         return match (va.is_empty(), vb.is_empty()) {
-            (false, true) if has_more(b, y.1, f + 1) => Ordering::Less,
+            (false, true) if has_more(&b, f + 1) => Ordering::Less,
             (false, true) => Ordering::Greater,
-            (true, false) if has_more(a, x.1, f + 1) => Ordering::Greater,
+            (true, false) if has_more(&a, f + 1) => Ordering::Greater,
             (true, false) => Ordering::Less,
             _ => va.cmp(vb),
         };

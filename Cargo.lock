@@ -3076,6 +3076,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "toml",
+ "twox-hash",
 ]
 
 [[package]]

@@ -1,0 +1,9 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "limit_ratio by (job) (0.5, http_requests_total)"
+---
+Projection: labels{__name__, job, pod}, limit_ratio(samples, ratio=0.5, 600000..1200000 step 30s)
+  SubqueryAlias: limit_ratio_0
+    Projection: labels, samples, block_start, block_end
+      SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+        TableScan: http_requests_total

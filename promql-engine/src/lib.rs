@@ -31,6 +31,8 @@
 pub mod absent;
 pub mod aggregate; // benches/kernels.rs
 mod aggregate_histogram;
+mod aggregate_k;
+mod aggregate_quantile;
 pub mod binary; // benches/kernels.rs
 mod buffer;
 pub(crate) mod drop_name;
@@ -44,6 +46,7 @@ pub mod histogram;
 pub(crate) mod histogram_fn;
 pub(crate) mod labels;
 mod labelset;
+mod limit_ratio;
 mod matcher;
 pub mod math; // benches/kernels.rs
 pub(crate) mod memory;
@@ -60,6 +63,7 @@ pub mod series;
 mod series_eval;
 pub(crate) mod sort;
 pub mod source;
+pub(crate) mod step_param;
 pub(crate) mod to_scalar;
 pub mod value_type;
 

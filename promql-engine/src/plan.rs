@@ -51,6 +51,8 @@ use promql_parser::token::ItemType;
 use crate::absent;
 use crate::aggregate::{self, Op};
 use crate::aggregate_histogram;
+use crate::aggregate_k;
+use crate::aggregate_quantile;
 use crate::binary;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
@@ -59,6 +61,7 @@ use crate::error::EngineError;
 use crate::histogram::HISTOGRAMS;
 use crate::histogram_fn;
 use crate::labels;
+use crate::limit_ratio;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::merge_series;
 use crate::params::{step_count, Params, Reach};
@@ -69,6 +72,7 @@ use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES};
 use crate::series_eval::SeriesEval;
 use crate::sort;
 use crate::source::{Grouping, SelectHints, SelectorTable, SeriesSource};
+use crate::step_param::StepParam;
 use crate::to_scalar;
 use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
@@ -416,9 +420,14 @@ const BINARY_STAGE: &str = "binary";
 /// produces can be spelled this way.
 const PAIRS: &str = "__pairs__";
 
-/// What `Unnest` calls one field of an opened struct.
-fn pair_column(field: &str) -> Column {
-    Column::new_unqualified(format!("{PAIRS}.{field}"))
+/// The same for the series that `topk` and its like choose from a group.
+pub(crate) const CHOSEN: &str = "__chosen__";
+
+/// `column` of the series in the list `of`, once `Unnest` has opened it.
+fn unnested(of: &str, column: &str) -> datafusion::logical_expr::Expr {
+    binary::unnested_udf()
+        .call(vec![col(Column::new_unqualified(format!("{of}.{column}")))])
+        .alias(column)
 }
 
 /// The operator a binary expression is, or the feature that stands in
@@ -500,6 +509,13 @@ struct Planner<'a> {
     stages: usize,
     /// [`crate::EngineOptions::delayed_name_removal`].
     delayed_name_removal: bool,
+}
+
+/// An aggregation that answers with one series for each group.
+enum Fold {
+    /// Into a state of fixed size a step.
+    Lanes(Op),
+    Quantile(StepParam),
 }
 
 type Planning<'f> = Pin<Box<dyn Future<Output = Result<Planned, EngineError>> + Send + 'f>>;
@@ -1594,17 +1610,12 @@ impl Planner<'_> {
             true => binary::histograms::call(call),
             false => call,
         };
-        let unnested = |column: &str| {
-            binary::unnested_udf()
-                .call(vec![col(pair_column(column))])
-                .alias(column)
-        };
         let mut columns = whole_grid(
-            unnested(binary::PAIR_LABELS),
-            unnested(binary::PAIR_SAMPLES),
+            unnested(PAIRS, binary::PAIR_LABELS),
+            unnested(PAIRS, binary::PAIR_SAMPLES),
         );
         if histograms {
-            columns.push(unnested(HISTOGRAMS));
+            columns.push(unnested(PAIRS, HISTOGRAMS));
         }
         let plan = LogicalPlanBuilder::from(left)
             .union(right)?
@@ -1956,15 +1967,109 @@ impl Planner<'_> {
         })
     }
 
-    async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
-        let op = Op::from_token(agg.op)
-            .ok_or_else(|| EngineError::Unsupported(format!("the {} aggregation", agg.op)))?;
-        if agg.param.is_some() {
-            return Err(EngineError::Unsupported(format!(
-                "the {} aggregation with a parameter",
-                agg.op
-            )));
+    /// The parameter of an aggregation at every step, upstream's `newFParams`.
+    /// One that reads a vector, as in `topk(scalar(x), y)`, is a gap.
+    fn step_param(&self, agg: &AggregateExpr) -> Result<StepParam, EngineError> {
+        let param = agg.param.as_deref().ok_or_else(|| {
+            EngineError::Query(format!("the {} aggregation needs a parameter", agg.op))
+        })?;
+        StepParam::fold(&grid_of(self.query), |ts| scalar::fold(param, ts))
+    }
+
+    /// `topk`, `bottomk` and `limitk`. The answer is series of the input as
+    /// they came, so the store is not told that the grouping labels are all
+    /// that is needed.
+    async fn aggregate_k(
+        &mut self,
+        agg: &AggregateExpr,
+        op: aggregate_k::Op,
+    ) -> Result<Planned, EngineError> {
+        let k = self.step_param(agg)?;
+        aggregate_k::check_k(&k)?;
+        let above = Above {
+            func: Some(op.as_str()),
+            // Ties go by the whole label set, a name marked to go included.
+            // The choice must not depend on what is read of it above.
+            ..Above::default()
+        };
+        let input = match op.by_value() {
+            true => self.floats(&agg.expr, above).await?,
+            false => self.expr(&agg.expr, above).await?,
+        };
+
+        let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
+        let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
+        group.extend(labels::group_exprs(&keys));
+        let mut columns = canonical(unnested(CHOSEN, LABELS));
+        columns[1] = unnested(CHOSEN, SAMPLES);
+        if input.histograms {
+            columns.push(unnested(CHOSEN, HISTOGRAMS));
         }
+        let mut plan = LogicalPlanBuilder::from(input.plan)
+            .aggregate(
+                group,
+                vec![aggregate_k::call(op, k, input.histograms).alias(CHOSEN)],
+            )?
+            // Twice, for the reason `vector_vector` gives.
+            .unnest_column(Column::new_unqualified(CHOSEN))?
+            .unnest_column(Column::new_unqualified(CHOSEN))?
+            .project(columns)?;
+        // As for `sort`: an order means something at the root of an instant
+        // query only.
+        let is_root = matches!(self.root, Expr::Aggregate(root) if std::ptr::eq(root, agg));
+        if op.by_value() && is_root && self.query.start_ms == self.query.end_ms {
+            let ascending = op == aggregate_k::Op::Bottomk;
+            plan = plan.sort(sort::by_group_and_value(
+                &keys,
+                &input.label_names,
+                ascending,
+            ))?;
+        }
+        Ok(Planned {
+            plan: plan.build()?,
+            ..input
+        })
+    }
+
+    /// `limit_ratio`, a filter on each series: see [`limit_ratio`].
+    async fn limit_ratio(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        let ratio = self.step_param(agg)?;
+        limit_ratio::check_ratio(&ratio)?;
+        let above = Above {
+            func: Some("limit_ratio"),
+            // It hashes the whole label set, name included.
+            ..Above::default()
+        };
+        let input = self.expr(&agg.expr, above).await?;
+        let stage = self.stage("limit_ratio");
+        // Rebuilt for the reason `vector_scalar` rebuilds them.
+        let (labels_expr, _) = labels::keep(&input.label_names, |_| true);
+        let mut columns = canonical(labels_expr.alias(LABELS));
+        columns[1] = limit_ratio::call(ratio.clone(), col(SAMPLES)).alias(SAMPLES);
+        if input.histograms {
+            columns.push(limit_ratio::call(ratio, col(HISTOGRAMS)).alias(HISTOGRAMS));
+        }
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .alias(stage)?
+            .project(columns)?
+            .build()?;
+        Ok(Planned { plan, ..input })
+    }
+
+    async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        if let Some(op) = aggregate_k::Op::from_token(agg.op) {
+            return self.aggregate_k(agg, op).await;
+        }
+        if agg.op == ItemType::LimitRatio {
+            return self.limit_ratio(agg).await;
+        }
+        let fold = match agg.op {
+            ItemType::Quantile => Fold::Quantile(self.step_param(agg)?),
+            token => Fold::Lanes(
+                Op::from_token(token)
+                    .ok_or_else(|| EngineError::Unsupported(format!("the {token} aggregation")))?,
+            ),
+        };
         // `without` names what to drop, so it says nothing about which
         // labels a store may stop reading; only `by` does, and upstream's
         // `extractGroupsFromPath` hints on that alone.
@@ -1973,16 +2078,21 @@ impl Planner<'_> {
             by: true,
         });
         let above = Above {
-            func: Some(op.as_str()),
+            func: Some(match &fold {
+                Fold::Lanes(op) => op.as_str(),
+                Fold::Quantile(_) => "quantile",
+            }),
             grouping: grouping.as_ref(),
             // Every aggregation planned here answers with its group
             // labels only.
             reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
         };
-        let input = match op {
-            Op::Count | Op::Group => self.presence(&agg.expr, above).await?,
-            Op::Min | Op::Max | Op::Stddev | Op::Stdvar => self.floats(&agg.expr, above).await?,
-            Op::Sum | Op::Avg => self.expr(&agg.expr, above).await?,
+        let input = match fold {
+            Fold::Lanes(Op::Count | Op::Group) => self.presence(&agg.expr, above).await?,
+            Fold::Lanes(Op::Sum | Op::Avg) => self.expr(&agg.expr, above).await?,
+            Fold::Lanes(Op::Min | Op::Max | Op::Stddev | Op::Stdvar) | Fold::Quantile(_) => {
+                self.floats(&agg.expr, above).await?
+            }
         };
 
         let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
@@ -1990,9 +2100,10 @@ impl Planner<'_> {
         // and leaves when the block does.
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
         group.extend(labels::group_exprs(&keys));
-        let call = match input.histograms {
-            true => aggregate_histogram::call(op).alias(BOTH),
-            false => aggregate::call(
+        let call = match fold {
+            Fold::Quantile(q) => aggregate_quantile::call(q).alias(SAMPLES),
+            Fold::Lanes(op) if input.histograms => aggregate_histogram::call(op).alias(BOTH),
+            Fold::Lanes(op) => aggregate::call(
                 col(SAMPLES),
                 op,
                 self.query.start_ms,
@@ -2308,7 +2419,9 @@ mod tests {
         let ctx = SessionContext::new();
         let source = Recorder::default();
         let expr: Expr = promql_parser::Parser::new(
-            promql_parser::ParserOptions::new().with_extended_range_selectors(true),
+            promql_parser::ParserOptions::new()
+                .with_extended_range_selectors(true)
+                .with_experimental_functions(true),
         )
         .parse_expr(query)
         .expect("query parses");
@@ -2476,6 +2589,17 @@ mod tests {
         let hints = hints_of("count without (pod)(x)", range).await;
         assert_eq!(hints[0].func.as_deref(), Some("count"));
         assert_eq!(hints[0].grouping, None);
+
+        // `quantile` answers with its group, the ones that choose series
+        // with every label those have.
+        let hints = hints_of("quantile by (pod)(0.5, x)", range).await;
+        assert_eq!(hints[0].func.as_deref(), Some("quantile"));
+        assert!(hints[0].grouping.is_some());
+        for op in ["topk", "bottomk", "limitk", "limit_ratio"] {
+            let hints = hints_of(&format!("sum by (pod)({op} by (pod)(1, x))"), range).await;
+            assert_eq!(hints[0].func.as_deref(), Some(op));
+            assert_eq!(hints[0].grouping, None, "{op}");
+        }
 
         // Equal bounds are a one-step range query, not an instant one:
         // the step is still the grid the caller asked for.
@@ -2676,18 +2800,17 @@ mod tests {
             let query = format!("{op} by (pod) (up)");
             assert!(plan_of(&query, range).await.is_ok(), "{query}");
         }
-        for op in [
-            "topk",
-            "bottomk",
-            "quantile",
-            "count_values",
-            "limitk",
-            "limit_ratio",
+        for op in ["topk", "bottomk", "quantile", "limitk", "limit_ratio"] {
+            let query = format!("{op} by (pod) (1, up)");
+            assert!(plan_of(&query, range).await.is_ok(), "{query}");
+        }
+        for (query, gap) in [
+            (r#"count_values("v", up)"#, "count_values"),
+            ("topk(scalar(up), up)", "scalar"),
         ] {
-            let query = format!("{op}(1, up)");
-            let err = plan_of(&query, range).await.unwrap_err();
+            let err = plan_of(query, range).await.unwrap_err();
             assert!(matches!(err, EngineError::Unsupported(_)), "{query}: {err}");
-            assert!(err.to_string().contains(op), "{query}: {err}");
+            assert!(err.to_string().contains(gap), "{query}: {err}");
         }
     }
 

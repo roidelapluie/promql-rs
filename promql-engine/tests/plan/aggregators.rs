@@ -186,3 +186,48 @@ fn without_resolves_to_the_remaining_keys_at_plan_time() {
         query
     );
 }
+
+const TWO: &[&str] = &[
+    r#"http_requests_total{job="api", pod="api-1"} 0"#,
+    r#"http_requests_total{job="web", pod="web-1"} 0"#,
+];
+
+/// The aggregate answers with a list of series per group, and two unnests
+/// make rows of it: every label is still there above a `by`. The parameter
+/// is in the call, one value for all steps or one for each.
+#[test]
+fn topk_unnests_the_series_it_chose() {
+    let case = Case::new(RANGE, TWO).partitions(2);
+    let query = "topk by (job) (2, http_requests_total)";
+    assert_snapshot!("topk", case.plan(query), query);
+    assert_snapshot!("topk_physical", case.physical(query), query);
+    let query = "bottomk(time() / 600, http_requests_total)";
+    assert_snapshot!("bottomk_with_a_moving_k", case.plan(query), query);
+}
+
+/// At the root of an instant query, and only there, a sort by group and
+/// value goes on top.
+#[test]
+fn topk_answered_by_an_instant_query() {
+    let case = Case::new(RANGE, TWO).instant();
+    let query = "topk by (job) (2, http_requests_total)";
+    assert_snapshot!("topk_answered_by_an_instant_query", case.plan(query), query);
+    let query = "topk by (job) (2, http_requests_total) + 0";
+    assert!(!case.plan(query).contains("Sort"), "{}", case.plan(query));
+}
+
+/// The shape of any other aggregation.
+#[test]
+fn quantile() {
+    let case = Case::new(RANGE, TWO);
+    let query = "quantile by (job) (0.9, http_requests_total)";
+    assert_snapshot!("quantile", case.plan(query), query);
+}
+
+/// No aggregate: whether a series is in depends on its labels alone.
+#[test]
+fn limit_ratio_is_a_filter_on_each_series() {
+    let case = Case::new(RANGE, TWO);
+    let query = "limit_ratio by (job) (0.5, http_requests_total)";
+    assert_snapshot!("limit_ratio", case.plan(query), query);
+}

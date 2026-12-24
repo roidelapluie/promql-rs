@@ -116,12 +116,12 @@ fn matchers_reach_the_source() {
 #[test]
 fn anything_but_a_selector_is_unsupported_by_name() {
     let engine = Engine::blocking().unwrap();
-    let query = "topk(2, http_requests_total)";
+    let query = "count_values(\"v\", http_requests_total)";
     let err = engine
         .range_query(envoy().as_ref(), query, &RangeQuery::new(0, 60_000, 30_000))
         .unwrap_err();
     match err {
-        EngineError::Unsupported(f) => assert_eq!(f, "the topk aggregation", "{query}"),
+        EngineError::Unsupported(f) => assert_eq!(f, "the count_values aggregation", "{query}"),
         other => panic!("{query}: expected Unsupported, got {other}"),
     }
 }

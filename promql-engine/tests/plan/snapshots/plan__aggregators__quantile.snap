@@ -1,0 +1,9 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "quantile by (job) (0.9, http_requests_total)"
+---
+Projection: labels{job: __group__job}
+  Aggregate: quantile by (job) (samples, q=0.9, 600000..1200000 step 30s) per block
+    Projection: labels, samples, block_start, block_end
+      SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+        TableScan: http_requests_total

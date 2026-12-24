@@ -29,13 +29,14 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::plan_err;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::expr_fn::get_field;
-use datafusion::functions::math::expr_fn::isnan;
+use datafusion::functions::math::expr_fn::{isnan, iszero};
 use datafusion::functions_nested::expr_fn::array_element;
 use datafusion::logical_expr::{
-    col, lit, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr,
-    Volatility,
+    col, lit, when, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    SortExpr, Volatility,
 };
 
+use crate::drop_name::DROP_NAME;
 use crate::series::{self, LABELS, SAMPLES, VALUE};
 
 /// Which of the four this is. Named for the `promql/functions.go`
@@ -94,16 +95,7 @@ impl Func {
 pub fn exprs(func: Func, labels: &[String], label_names: &[String]) -> Vec<SortExpr> {
     let asc = func.ascending();
     if !func.by_label() {
-        // An instant query narrows a row to at most one sample, so the
-        // last is the step's. A row with none is null, which sorts after
-        // every NaN, and `drop_empty` removes it before anyone sees it.
-        let value = get_field(array_element(col(SAMPLES), lit(-1_i64)), VALUE);
-        return vec![
-            // NaN last whichever way the values go: `funcSort` and
-            // `funcSortDesc` both reverse a heap that sorts NaN first.
-            SortExpr::new(isnan(value.clone()), true, false),
-            SortExpr::new(value, asc, false),
-        ];
+        return by_value(asc);
     }
     labels
         .iter()
@@ -119,6 +111,46 @@ pub fn exprs(func: Func, labels: &[String], label_names: &[String]) -> Vec<SortE
             false,
         )))
         .collect()
+}
+
+/// The value of an instant query's row.
+fn value() -> Expr {
+    // An instant query narrows a row to at most one sample, so the
+    // last is the step's. A row with none is null, which sorts after
+    // every NaN, and `drop_empty` removes it before anyone sees it.
+    get_field(array_element(col(SAMPLES), lit(-1_i64)), VALUE)
+}
+
+fn by_value(asc: bool) -> Vec<SortExpr> {
+    let value = value();
+    vec![
+        // NaN last whichever way the values go: `funcSort` and
+        // `funcSortDesc` both reverse a heap that sorts NaN first.
+        SortExpr::new(isnan(value.clone()), true, false),
+        SortExpr::new(value, asc, false),
+    ]
+}
+
+/// The order of an instant `topk` or `bottomk`, whose groups `keys` tell apart:
+/// a group at a time, by value within it, equal values by label set.
+///
+/// Upstream returns the groups as it first met them, which follows from the
+/// order of its input. Here they are in the order of their labels.
+pub fn by_group_and_value(keys: &[String], label_names: &[String], asc: bool) -> Vec<SortExpr> {
+    let group = keys
+        .iter()
+        .map(|key| SortExpr::new(crate::labels::field(label_names, key), true, false));
+    let labels = SortExpr::new(Set::udf().call(vec![col(LABELS)]), true, false);
+    // Arrow tells the zeros apart, and one NaN from another. Here both are
+    // ties, as they are when the series are chosen.
+    let tied = isnan(value()).or(iszero(value()));
+    let number = when(tied, lit(0.0)).otherwise(value());
+    let number = number.expect("one type in both branches");
+    let values = [
+        SortExpr::new(isnan(value()), true, false),
+        SortExpr::new(number, asc, false),
+    ];
+    group.chain(values).chain([labels]).collect()
 }
 
 /// `promql_natural_key(value)`: one label value as a byte string ordered
@@ -230,7 +262,8 @@ impl ScalarUDFImpl for Set {
             // not carry the label, which is exactly `labels.Labels`.
             for (field, column) in labels.fields().iter().zip(labels.columns()) {
                 let value = read_string(column, row)?;
-                if value.is_empty() {
+                // The mark on a name is no label of the series.
+                if value.is_empty() || field.name() == DROP_NAME {
                     continue;
                 }
                 escape(field.name(), &mut key);

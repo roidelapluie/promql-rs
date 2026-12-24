@@ -49,6 +49,8 @@ serde_json = "1.0"
 thiserror = "2.0"
 toml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# The hash behind `limit_ratio`, which upstream takes from cespare/xxhash.
+twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [profile.bench]
 # Full debug info, which pprof reads to name inlined frames in a profile.

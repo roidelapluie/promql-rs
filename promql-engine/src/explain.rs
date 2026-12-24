@@ -31,7 +31,7 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::source_as_provider;
-use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::{
     Aggregate, Expr, Filter, LogicalPlan, Projection, Sort, SortExpr, TableScan,
 };
@@ -46,12 +46,16 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan};
 use promql_common::model::Duration;
 use promql_parser::ast::LabelMatcher;
 
+use crate::aggregate_k::AggregateK;
+use crate::aggregate_quantile::AggregateQuantile;
 use crate::buffer::Kernel;
+use crate::limit_ratio::LimitRatio;
 use crate::matcher::METRIC_NAME;
 use crate::range::RangeOp;
 use crate::series_eval::SeriesEval;
 use crate::source::{SelectHints, SelectorTable, SeriesSetExec};
-use crate::{absent, aggregate, labels, selector, series, to_scalar};
+use crate::step_param::StepParam;
+use crate::{absent, aggregate, aggregate_k, labels, selector, series, to_scalar};
 
 /// Renders `plan` the way `tests/plan/snapshots/` pins it. See the module doc
 /// comment for what "readable" means and why it is safe to pin.
@@ -372,9 +376,9 @@ fn render_expr(e: &Expr, single_scan: bool) -> String {
     match e {
         Expr::Alias(a) => format!("{} AS {}", render_expr(&a.expr, single_scan), a.name),
         Expr::Column(c) => render_column(c, single_scan),
-        Expr::ScalarFunction(f) => {
-            render_scalar_call(f.name(), &f.args, single_scan).unwrap_or_else(|| e.to_string())
-        }
+        Expr::ScalarFunction(f) => render_scalar_call(f.name(), &f.args, single_scan)
+            .or_else(|| render_limit_ratio(f, single_scan))
+            .unwrap_or_else(|| e.to_string()),
         Expr::AggregateFunction(f) => {
             render_aggregate_function(f, single_scan).unwrap_or_else(|| e.to_string())
         }
@@ -399,6 +403,53 @@ fn render_scalar_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> Opti
         "get_field" => render_get_field(args, single_scan),
         _ => None,
     }
+}
+
+/// `limit_ratio(samples, ratio=R, START..END step STEP)`.
+fn render_limit_ratio(f: &ScalarFunction, single_scan: bool) -> Option<String> {
+    let ratio = &f.func.inner().downcast_ref::<LimitRatio>()?.ratio;
+    let [labels, samples] = f.args.as_slice() else {
+        return None;
+    };
+    labels_column_text(labels, single_scan)?;
+    let samples = render_expr(samples, single_scan);
+    Some(format!(
+        "limit_ratio({})",
+        with_step_param(&samples, "ratio", ratio)?
+    ))
+}
+
+/// The arguments of a call that has a parameter of its own, and the grid.
+fn with_step_param(samples: &str, name: &str, param: &StepParam) -> Option<String> {
+    let (start, end, step) = param.bounds();
+    Some(format!(
+        "{samples}, {name}={param}, {start}..{end} step {}",
+        Duration::from_millis(step).ok()?
+    ))
+}
+
+/// The name and the arguments of an aggregation with a parameter. The call
+/// takes the labels too where the answer is series, which goes without saying.
+fn param_aggregate(f: &AggregateFunction, single_scan: bool) -> Option<(&'static str, String)> {
+    let args = &f.params.args;
+    let samples = |args: &[Expr]| {
+        let args: Vec<_> = args.iter().map(|a| render_expr(a, single_scan)).collect();
+        args.join(", ")
+    };
+    let function = f.func.inner();
+    if let Some(quantile) = function.downcast_ref::<AggregateQuantile>() {
+        return Some((
+            "quantile",
+            with_step_param(&samples(args), "q", &quantile.q)?,
+        ));
+    }
+    let chosen = function.downcast_ref::<AggregateK>()?;
+    let (labels, rest) = args.split_first()?;
+    labels_column_text(labels, single_scan)?;
+    Some((
+        chosen.op.as_str(),
+        with_step_param(&samples(rest), "k", &chosen.k)?,
+    ))
 }
 
 fn render_aggregate_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> Option<String> {
@@ -668,7 +719,10 @@ fn render_aggregate_function(f: &AggregateFunction, single_scan: bool) -> Option
     if p.distinct || p.filter.is_some() || !p.order_by.is_empty() || p.null_treatment.is_some() {
         return None;
     }
-    render_aggregate_call(f.func.name(), &p.args, single_scan)
+    render_aggregate_call(f.func.name(), &p.args, single_scan).or_else(|| {
+        let (op, args) = param_aggregate(f, single_scan)?;
+        Some(format!("{op}({args})"))
+    })
 }
 
 /// `promql_absent(samples, start, end, step)` as
@@ -689,10 +743,8 @@ fn render_absent_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> Opti
 }
 
 /// `promql_aggregate(samples, '<op>', start, end, step)` as
-/// `<op>(samples, START..END step STEP)`. No `topk`/`quantile` parameter:
-/// `plan.rs`'s `aggregate` rejects an aggregation with a parameter as
-/// unsupported before planning reaches here, so the call has exactly
-/// these five positional arguments.
+/// `<op>(samples, START..END step STEP)`. The aggregations with a parameter are
+/// other functions, see [`param_aggregate`].
 fn render_aggregate_op<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
     if args.len() != 5 {
         return None;
@@ -719,12 +771,17 @@ fn render_aggregate_node(agg: &Aggregate, single_scan: bool) -> Option<String> {
     let Expr::Alias(alias) = &agg.aggr_expr[0] else {
         return None;
     };
-    if alias.name != series::SAMPLES {
-        return None;
-    }
     let Expr::AggregateFunction(f) = alias.expr.as_ref() else {
         return None;
     };
+    // The list of series that the plan unnests has a name of its own.
+    let answer = match f.func.name() {
+        aggregate_k::NAME => crate::plan::CHOSEN,
+        _ => series::SAMPLES,
+    };
+    if alias.name != answer {
+        return None;
+    }
     let p = &f.params;
     if p.distinct || p.filter.is_some() || !p.order_by.is_empty() || p.null_treatment.is_some() {
         return None;
@@ -748,47 +805,45 @@ fn render_aggregate_node(agg: &Aggregate, single_scan: bool) -> Option<String> {
         return None;
     }
 
-    match f.func.name() {
+    let (op, args) = match f.func.name() {
         aggregate::NAME => {
             let args = &p.args;
             if args.len() != 5 {
                 return None;
             }
             let samples = render_expr(&args[0], single_scan);
-            let op = utf8_literal(&args[1])?;
             let start = require_i64(&args[2])?;
             let end = require_i64(&args[3])?;
-            let step = require_i64(&args[4])?;
-
-            let mut keys = Vec::with_capacity(rest.len());
-            for e in rest {
-                let Expr::Alias(a) = e else { return None };
-                let Expr::ScalarFunction(gf) = a.expr.as_ref() else {
-                    return None;
-                };
-                if gf.name() != "get_field" || gf.args.len() != 2 {
-                    return None;
-                }
-                labels_column_text(&gf.args[0], single_scan)?;
-                let key = utf8_literal(&gf.args[1])?;
-                if a.name != labels::group_alias(key) {
-                    return None;
-                }
-                keys.push(key);
-            }
-
-            let step_text = Duration::from_millis(step).ok()?;
-            Some(if keys.is_empty() {
-                format!("Aggregate: {op}({samples}, {start}..{end} step {step_text}) per block")
-            } else {
-                format!(
-                    "Aggregate: {op} by ({}) ({samples}, {start}..{end} step {step_text}) per block",
-                    keys.join(", ")
-                )
-            })
+            let step = Duration::from_millis(require_i64(&args[4])?).ok()?;
+            let args = format!("{samples}, {start}..{end} step {step}");
+            (utf8_literal(&p.args[1])?, args)
         }
-        _ => None,
+        _ => param_aggregate(f, single_scan)?,
+    };
+
+    let mut keys = Vec::with_capacity(rest.len());
+    for e in rest {
+        let Expr::Alias(a) = e else { return None };
+        let Expr::ScalarFunction(gf) = a.expr.as_ref() else {
+            return None;
+        };
+        if gf.name() != "get_field" || gf.args.len() != 2 {
+            return None;
+        }
+        labels_column_text(&gf.args[0], single_scan)?;
+        let key = utf8_literal(&gf.args[1])?;
+        if a.name != labels::group_alias(key) {
+            return None;
+        }
+        keys.push(key);
     }
+    Some(match keys.is_empty() {
+        true => format!("Aggregate: {op}({args}) per block"),
+        false => format!(
+            "Aggregate: {op} by ({}) ({args}) per block",
+            keys.join(", ")
+        ),
+    })
 }
 
 /// Native aggregate grid arguments are non-null Int64 literals.

@@ -123,6 +123,18 @@ matching uses evaluated steps, not raw block/ID keys;
 existing whole-grid binary matching is not changed by this evaluator work.
 [`engine-blocks.md`](engine-blocks.md) walks numerical block edges.
 
+`topk`, `bottomk` and `limitk` (`aggregate_k.rs`) are such an aggregate too,
+but answer with a list of whole series per group, which two unnests turn into
+rows. The store is not given their `by` labels as a grouping, because every
+label is in the answer. Among equal values the series that comes first in
+`labels.Compare` order is kept, so the answer is the same for any partitions
+and blocks. Upstream leaves it to the order of its input and the shape of its
+heap, and can keep another one. `limitk` has only ties, so it takes the first
+`k` label sets: always the same prefix, not a random sample. `limit_ratio` (`limit_ratio.rs`) decides by a
+hash of the labels alone. It is a filter on each row, with no state. `k`, `q`
+and the ratio may move with the step, but only as a function of time: one that
+reads a vector (`topk(scalar(x), y)`) is not supported.
+
 ## Kernel state
 
 A kernel reduces one step's window to a value: `range::evaluate` for a range
@@ -231,7 +243,16 @@ shifting every existing lane; it remains charged in the capacity estimate.
 For ordinary block-local input this is
 **O(live groups × steps per block)** rather than each group over the whole query
 grid. Native DataFusion batching and spill can retain groups from several blocks;
-this is not a guarantee of exactly one block of upper state. Result collection
+this is not a guarantee of exactly one block of upper state. `topk`, `bottomk`
+and `limitk` hold at most **k samples per group and step**, plus the labels of
+the series those belong to, once each. `quantile` needs all values of a step at
+once: it holds **every sample of its input**, 16 bytes each, per block, and as
+much again for the largest group while it answers. Neither allocates by the
+span of the grid, only by the steps that have a sample. Both are charged to the
+reservation, but DataFusion charges an aggregate after each batch it takes in,
+not before. So one batch per partition can be held over the limit: at most
+about 200 bytes for each sample in it, plus its labels and histograms. The
+answer being built is not charged by the aggregate either. Result collection
 still holds the full answer. These are state bounds, not a claim that arbitrary
 source batches, block grids or final answers have a universal byte limit.
 
@@ -294,7 +315,10 @@ Functions, unary minus, vector-scalar arithmetic and `bool` comparisons mark.
 The planner passes down which metadata labels the operators above can still
 read: none at the root or under `absent`, the `by` labels, `__type__` and
 `__unit__` under `without` unless listed, and for arithmetic only its match
-signature and `group_left` labels, since it drops the rest itself. A marking
+signature and `group_left` labels, since it drops the rest itself. `topk`,
+`bottomk`, `limitk` and `limit_ratio` read everything: ties and the hash go by
+the whole label set, and which series are chosen must not depend on what is
+read above. A marking
 call whose input carries none of those drops the metadata at once. Vector-vector arithmetic drops it at once (`changesMetricSchema`), and
 other vector-vector results carry `DropName: returnBool`. `sum by (__name__)`
 keeps the mark if any member with a sample had it, over the whole row rather
@@ -334,8 +358,9 @@ All planning and query entrypoints honor `EngineOptions::parser`, with the
 experimental [feature flags](feature-flags.md) off by default.
 
 A root instant sort supplies the result order; a nested sort below a projection
-or aggregation does not. This policy is not inferred from physical operator
-types. `PreparedQuery::physical_plan()` exposes the template for inspection or raw
+or aggregation does not. A root instant `topk` or `bottomk` plans such a sort:
+by group, then by value, ties by label set. This policy is not inferred from
+physical operator types. `PreparedQuery::physical_plan()` exposes the template for inspection or raw
 streaming. Raw callers must reset it before execution and handle finalization
 themselves. Metrics belong to the reset execution tree, not the template.
 Public `value_type` and `ValueType` classify the expression without inspecting an
@@ -381,8 +406,8 @@ not a numerical expectation change.
 ## Non-goals
 
 Native histograms are read by selectors, range functions, the `histogram_*`
-functions, `sum`, `avg` and the binary operators; what upstream drops them from
-drops them here. The trim operators `</` and `>/` answer only for a histogram on
+functions, `sum`, `avg`, `limitk`, `limit_ratio` and the binary operators; what
+upstream drops them from drops them here. The trim operators `</` and `>/` answer only for a histogram on
 the left of a float and keep its name; a pair they do not answer is no match.
 Between vectors they are always planned over both kinds of samples, which holds
 rows and not a grid of steps per group. A bare `anchored` or `smoothed` range

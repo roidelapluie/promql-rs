@@ -97,6 +97,22 @@ kernel = "Aggregate: max by (job)"
 covers = "min, count, group"
 
 [[query]]
+name = "topk_by_job"
+expr = "topk by (job) (5, http_requests_total)"
+kernel = "Aggregate: topk by (job)"
+covers = "bottomk, limitk"
+
+[[query]]
+name = "quantile_by_job"
+expr = "quantile by (job) (0.9, http_requests_total)"
+kernel = "Aggregate: quantile by (job)"
+
+[[query]]
+name = "limit_ratio"
+expr = "limit_ratio(0.5, http_requests_total)"
+kernel = "limit_ratio(samples"
+
+[[query]]
 name = "abs"
 expr = "abs(http_requests_total)"
 kernel = ['promql_elementwise(', 'Utf8("abs")']

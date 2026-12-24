@@ -347,3 +347,93 @@ fn name_removal_is_delayed_only_when_the_option_is_on() {
         ""
     );
 }
+
+/// Which series is chosen does not depend on who reads its name afterwards.
+/// `a{pod="z"}` comes before `b{pod="a"}` with the name and after it without.
+#[test]
+fn a_tie_is_resolved_by_the_name_whatever_reads_the_result() {
+    let lines = [r#"b{pod="a"} -1"#, r#"a{pod="z"} -1"#];
+    let descriptions: Vec<_> = lines
+        .iter()
+        .map(|line| promql_parser::parse_series_desc(line).unwrap())
+        .collect();
+    let source = MemorySeriesSource::from_descriptions(&descriptions, 60.0);
+    let parser = promql_parser::ParserOptions::new().with_experimental_functions(true);
+    let options = EngineOptions::new()
+        .with_parser_options(parser)
+        .with_delayed_name_removal(true);
+    let engine = Engine::blocking_with_options(options).unwrap();
+    let pods = |query: &str| -> Vec<String> {
+        let range = RangeQuery::new(0, 0, 60_000);
+        let batches = engine
+            .range_query(&source, query, &range)
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let series = promql_engine::series::decode(&batches).unwrap();
+        assert!(series.iter().all(|s| s.label("__name__").is_empty()));
+        let mut pods: Vec<_> = series.iter().map(|s| s.label("pod").to_owned()).collect();
+        pods.sort();
+        pods
+    };
+    let selector = r#"abs({__name__=~"a|b"})"#;
+    let above = |inner: &str| {
+        [
+            inner.to_owned(),
+            format!("{inner} * 1"),
+            format!("sum by (pod) ({inner})"),
+            format!("sum by (pod, __name__) ({inner})"),
+            format!(r#"label_replace({inner}, "n", "$1", "__name__", "(.+)")"#),
+        ]
+    };
+    for op in ["topk", "bottomk", "limitk"] {
+        for query in above(&format!("{op}(1, {selector})")) {
+            assert_eq!(pods(&query), ["z"], "{query}");
+        }
+    }
+    // The hash takes the name in as well. Some ratio tells the two apart.
+    for tenth in 1..10 {
+        let queries = above(&format!("limit_ratio(0.{tenth}, {selector})"));
+        let first = pods(&queries[0]);
+        for query in &queries {
+            assert_eq!(pods(query), first, "{query}");
+        }
+    }
+}
+
+/// A mark on some rows and not on others is no label: equal values are in the
+/// order of the labels a series has.
+#[test]
+fn a_mark_does_not_order_an_instant_answer() {
+    let lines = [r#"x{pod="a"} 1"#, r#"x{pod="z"} 1"#];
+    let descriptions: Vec<_> = lines
+        .iter()
+        .map(|line| promql_parser::parse_series_desc(line).unwrap())
+        .collect();
+    let source = MemorySeriesSource::from_descriptions(&descriptions, 60.0);
+    let parser = promql_parser::ParserOptions::new().with_experimental_functions(true);
+    let options = EngineOptions::new()
+        .with_parser_options(parser)
+        .with_delayed_name_removal(true);
+    let engine = Engine::with_options(options);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pods = |query: &str| -> Vec<String> {
+        let result = runtime
+            .block_on(engine.instant_query_async(&source, query, 0))
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let InstantResult::Vector(batches) = result else {
+            panic!("{query} is not a vector")
+        };
+        let series = promql_engine::series::decode(&batches).unwrap();
+        series.iter().map(|s| s.label("pod").to_owned()).collect()
+    };
+    for (marked, plain) in [("a", "z"), ("z", "a")] {
+        let input = format!(r#"abs(x{{pod="{marked}"}}) or x{{pod="{plain}"}}"#);
+        for query in [
+            format!("topk(2, {input})"),
+            format!("bottomk(2, {input})"),
+            // Its last key is the whole label set too.
+            format!(r#"sort_by_label({input}, "none")"#),
+        ] {
+            assert_eq!(pods(&query), ["a", "z"], "{query}");
+        }
+    }
+}

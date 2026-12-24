@@ -1,0 +1,11 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "bottomk(time() / 600, http_requests_total)"
+---
+Projection: promql_unnested(__chosen__.labels), promql_unnested(__chosen__.samples)
+  Unnest: lists[] structs[__chosen__]
+    Unnest: lists[__chosen__|depth=1] structs[]
+      Aggregate: bottomk(samples, k=[1, 1.05, 1.1, 1.15, …], 600000..1200000 step 30s) per block
+        Projection: labels, samples, block_start, block_end
+          SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+            TableScan: http_requests_total

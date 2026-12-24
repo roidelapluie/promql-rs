@@ -1,0 +1,12 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "topk by (job) (2, http_requests_total)"
+---
+Sort: labels.job ASC NULLS LAST, isnan(get_field(array_element(samples, Int64(-1)), Utf8("value"))) ASC NULLS LAST, CASE WHEN isnan(get_field(array_element(samples, Int64(-1)), Utf8("value"))) OR iszero(get_field(array_element(samples, Int64(-1)), Utf8("value"))) THEN Float64(0) ELSE get_field(array_element(samples, Int64(-1)), Utf8("value")) END DESC NULLS LAST, promql_labels_key(labels) ASC NULLS LAST
+  Projection: promql_unnested(__chosen__.labels), promql_unnested(__chosen__.samples)
+    Unnest: lists[] structs[__chosen__]
+      Unnest: lists[__chosen__|depth=1] structs[]
+        Aggregate: topk by (job) (samples, k=2, 600000..600000 step 1ms) per block
+          Projection: labels, samples, block_start, block_end
+            SeriesEval: vector_selector(samples, 600000..600000 step 1ms, lookback 5m) per series per block
+              TableScan: http_requests_total
