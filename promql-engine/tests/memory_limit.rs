@@ -1,5 +1,6 @@
 //! The runtime a caller gives an engine is the one its queries run in.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -126,5 +127,42 @@ fn engines_with_one_runtime_share_its_limit() {
     held.try_grow((64 << 20) - (64 << 10)).unwrap();
     for engine in [&one, &two] {
         engine.range_query(&source, QUERY, &range()).unwrap_err();
+    }
+}
+
+/// An aggregation by name whose members differ in their mark is one series over
+/// all blocks, but holds steps only where it has samples: here the first and the
+/// last of 100,000, which would be 25 MB of lanes.
+#[test]
+fn an_aggregation_by_name_holds_no_steps_between_sparse_blocks() {
+    const LAST: u64 = 99_999;
+    let mut series = Vec::new();
+    for id in 0..32 {
+        let line = format!(r#"x{{id="{id}"}} 1 stale _x{} 1"#, LAST - 2);
+        series.push(promql_parser::parse_series_desc(&line).unwrap());
+    }
+    let source = MemorySeriesSource::from_descriptions(&series, 15.0)
+        .blocks(std::num::NonZeroU64::new(3_600_000).unwrap());
+    let runtime = runtime(8 << 20);
+    let execution = ExecutionOptions::new().with_runtime_env(Arc::clone(&runtime));
+    let options = EngineOptions::new()
+        .with_delayed_name_removal(true)
+        .with_execution_options(execution);
+    let engine = Engine::blocking_with_options(options).unwrap();
+    let query = r#"sum by (__name__, id) (label_replace(x * 1, "__name__", "x", "id", "1"))"#;
+    for query in [query.to_string(), format!("sum by (id) ({query})")] {
+        let range = RangeQuery::new(0, LAST as i64 * 15_000, 15_000);
+        let batches = engine.range_query(&source, &query, &range).unwrap();
+        // A row per block, or one for both.
+        let mut answer: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for s in promql_engine::series::decode(&batches).unwrap() {
+            let labels = format!("{:?}", s.labels().collect::<Vec<_>>());
+            answer.entry(labels).or_default().extend(s.timestamps());
+        }
+        assert_eq!(answer.len(), 32, "{query}");
+        for timestamps in answer.values_mut() {
+            timestamps.sort();
+            assert_eq!(*timestamps, [0, LAST as i64 * 15_000], "{query}");
+        }
     }
 }

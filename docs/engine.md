@@ -323,15 +323,47 @@ signature and `group_left` labels, since it drops the rest itself. `topk`,
 the whole label set, and which series are chosen must not depend on what is
 read above. A marking
 call whose input carries none of those drops the metadata at once. Vector-vector arithmetic drops it at once (`changesMetricSchema`), and
-other vector-vector results carry `DropName: returnBool`. `sum by (__name__)`
-keeps the mark if any member with a sample had it, over the whole row rather
-than per step. So does the merge of `label_replace` over histograms, where
-upstream keeps the mark of the first series: if series that disagree about it
-take turns under one label set, the name can go in one block and stay in another.
+other vector-vector results carry `DropName: returnBool`.
+
+A series has one mark for the whole query, whatever block or side its rows come
+from. Only where rows carry the mark can they disagree about it, and there one
+node holds the rows of a series and settles it as upstream does. An aggregation
+or a merge still answers a row per block:
+
+- `or` takes the mark of the sample that starts the series.
+- `by (__name__)` takes the mark of the last step: set if any member with a
+  sample there is marked. Each block is aggregated alone, and the last block
+  with an answer decides. If `sum` or `avg` finds floats and histograms at the
+  last step of that block it has no answer for it, and upstream keeps the mark
+  of the step before. This engine does not.
+- `label_replace` and `label_join` merge the series they gave one label set and
+  take the mark of the first. That is the first by the replaced label here, and
+  the first the storage returned upstream, which after `or` is a random one.
+  Only a selection with histograms is merged.
+
+A set operator tells series apart by their labels, so its operands keep the names
+where dropping them could make two series one: a side with several metrics
+of which one is marked, or, for a result, `or` between a name kept and the same
+name dropped. `rate(x[5m]) or vector(0)` needs neither. The query does not say
+which series differ in `__type__` or `__unit__` alone, so a set operator always
+keeps those.
 `label_replace` and `label_join` writing `__name__` clear it.
-Otherwise a `promql_drop_name` projection over the root, above a root sort,
+A `promql_drop_name` projection over the root, above a root sort,
 applies the cleanup and leaves an empty `__name__` field, which the shape
 reads as absent. Only a root sort is planned: a nested one orders nothing.
+
+Known differences from upstream in `label_replace` and `label_join` over floats:
+
+- They do not merge. Two series that take turns under
+  one label set and differ in their mark stay two, where upstream answers one:
+  `label_replace(label_replace(sum_over_time(x[1m]), "__name__", "x", "a", "q"),
+  "a", "b", "", "")` over an `x{a="q"}` that ends before `x{a="r"}` starts. A
+  merge made a plain rename of `rate(x[5m])` take 48% more time and 85% more
+  memory, and few renames have anything to merge.
+- A collision of two such series at one step is looked for in the result only
+  (`labelset::finalize`), or where `or` meets it. `sum without (a)
+  (label_join(x, "b", ""))` answers where upstream fails with "vector cannot
+  contain metrics with the same labelset". This is so with the option off too.
 
 ## Public results and execution APIs
 

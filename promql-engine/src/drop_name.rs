@@ -11,18 +11,22 @@ use datafusion::arrow::compute::kernels::zip::zip;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::{internal_err, plan_err, ScalarValue};
 use datafusion::error::Result;
-use datafusion::functions::core::expr_fn::get_field;
-use datafusion::functions_aggregate::expr_fn::max;
-use datafusion::functions_nested::expr_fn::cardinality;
+use datafusion::functions::core::expr_fn::{get_field, greatest};
+use datafusion::functions_aggregate::expr_fn::{first_value, last_value};
+use datafusion::functions_nested::expr_fn::{array_element, cardinality};
 use datafusion::logical_expr::{
-    col, lit, ColumnarValue, Expr, ExprFunctionExt, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    col, lit, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 
+use promql_parser::ast::{self, MatchOp};
+use promql_parser::token::ItemType;
+
+use crate::binary;
 use crate::histogram::HISTOGRAMS;
 use crate::labels;
 use crate::matcher::METRIC_NAME;
-use crate::series::{self, LABELS, SAMPLES};
+use crate::series::{self, LABELS, SAMPLES, TIMESTAMP};
 
 /// The reserved label carrying upstream's `DropName` per row.
 pub const DROP_NAME: &str = "__promql_drop_name__";
@@ -59,12 +63,52 @@ pub fn with_mark(names: &[String]) -> Vec<String> {
 /// Which [`METADATA`] labels the operators above a plan node can still
 /// read. Unknown (`None` where it is passed) means all of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Reads([bool; 3]);
+pub struct Reads {
+    metadata: [bool; 3],
+    /// Whether series that differ in a metadata label alone have to stay
+    /// apart, although nothing reads that label: they are rows of the result,
+    /// and `or` has to tell which of them are one series.
+    series: bool,
+    /// Whether that is so of series that differ in their type or unit. Which
+    /// they have is not in the query, so a set operator always asks for them.
+    kinds: bool,
+}
 
 impl Reads {
     /// The metadata labels among `names`.
     pub fn named(names: &[String]) -> Reads {
-        Reads(METADATA.map(|label| names.iter().any(|name| name == label)))
+        Reads {
+            metadata: METADATA.map(|label| names.iter().any(|name| name == label)),
+            ..Reads::default()
+        }
+    }
+
+    /// What the result reads.
+    pub fn result() -> Reads {
+        Reads {
+            series: true,
+            ..Reads::default()
+        }
+    }
+
+    /// What is read below an operator that marks every row.
+    pub fn below_mark(self) -> Reads {
+        Reads {
+            series: false,
+            ..self
+        }
+    }
+
+    /// What is read below a set operator, which holds a series by its labels.
+    pub fn below_set(self) -> Reads {
+        Reads {
+            kinds: true,
+            ..self
+        }
+    }
+
+    pub fn series(self) -> bool {
+        self.series
     }
 
     /// What a `by`/`on` (`only`) or a `without`/`ignoring` list keeps. A
@@ -78,15 +122,150 @@ impl Reads {
     }
 
     pub fn or(self, other: Reads) -> Reads {
-        Reads([0, 1, 2].map(|i| self.0[i] || other.0[i]))
+        Reads {
+            metadata: [0, 1, 2].map(|i| self.metadata[i] || other.metadata[i]),
+            series: self.series || other.series,
+            kinds: self.kinds || other.kinds,
+        }
     }
 
     fn any_in(self, names: &[String]) -> bool {
-        METADATA
-            .iter()
-            .zip(self.0)
-            .any(|(label, read)| read && names.iter().any(|name| name == label))
+        METADATA.iter().zip(self.metadata).any(|(label, read)| {
+            (read || self.kinds && *label != METRIC_NAME) && names.iter().any(|name| name == label)
+        })
     }
+}
+
+/// The metric names that the series of an expression can have, for the series
+/// that keep theirs and for those that are marked. `None` is any name.
+#[derive(Default)]
+struct MetricNames<'a> {
+    kept: Vec<Option<&'a str>>,
+    marked: Vec<Option<&'a str>>,
+}
+
+impl<'a> MetricNames<'a> {
+    fn of(expr: &'a ast::Expr) -> Self {
+        match expr {
+            ast::Expr::Paren(p) => Self::of(&p.expr),
+            ast::Expr::StepInvariant(e) => Self::of(e),
+            ast::Expr::VectorSelector(vs) => {
+                let quoted = vs.label_matchers.iter().find(|m| {
+                    m.name == METRIC_NAME && m.op == MatchOp::Equal && !m.value.is_empty()
+                });
+                let name = match vs.name.is_empty() {
+                    true => quoted.map(|m| m.value.as_str()),
+                    false => Some(vs.name.as_str()),
+                };
+                Self {
+                    kept: vec![name],
+                    marked: Vec::new(),
+                }
+            }
+            ast::Expr::MatrixSelector(m) => Self::of(&m.vector_selector),
+            ast::Expr::Unary(u) if u.op == ItemType::Sub => Self::of(&u.expr).mark(),
+            ast::Expr::Unary(u) => Self::of(&u.expr),
+            ast::Expr::NumberLiteral(_) | ast::Expr::StringLiteral(_) | ast::Expr::Duration(_) => {
+                Self::default()
+            }
+            ast::Expr::Call(call) => {
+                let of = call
+                    .args
+                    .iter()
+                    .map(Self::of)
+                    .fold(Self::default(), Self::or);
+                match call.func.name.as_str() {
+                    "last_over_time" | "first_over_time" | "sort" | "sort_desc"
+                    | "sort_by_label" | "sort_by_label_desc" => of,
+                    // It can write the name, also on series that have none.
+                    "label_replace" | "label_join" => {
+                        let mut of = of.any();
+                        of.kept = vec![None];
+                        of
+                    }
+                    _ => of.mark(),
+                }
+            }
+            ast::Expr::Aggregate(a) => match a.op {
+                ItemType::Topk | ItemType::Bottomk | ItemType::Limitk | ItemType::LimitRatio => {
+                    Self::of(&a.expr)
+                }
+                _ if a.without || !has_metadata(&a.grouping) => Self::default(),
+                _ => Self::of(&a.expr).any(),
+            },
+            ast::Expr::Binary(b) => {
+                let (lhs, rhs) = (Self::of(&b.lhs), Self::of(&b.rhs));
+                match binary::Op::from_token(b.op) {
+                    Some(binary::Op::Or) => lhs.or(rhs),
+                    Some(binary::Op::And | binary::Op::Unless) => lhs,
+                    Some(op) if op.drops_metric_name(b.return_bool) => lhs.or(rhs).mark(),
+                    // A filter: only one between two vectors clears the mark.
+                    _ if [&b.lhs, &b.rhs]
+                        .map(|e| e.value_type())
+                        .contains(&ast::ValueType::Scalar) =>
+                    {
+                        lhs.or(rhs)
+                    }
+                    _ => lhs.or(rhs).unmark(),
+                }
+            }
+            _ => Self {
+                kept: vec![None],
+                marked: vec![None],
+            },
+        }
+    }
+
+    fn or(mut self, other: Self) -> Self {
+        self.kept.extend(other.kept);
+        self.marked.extend(other.marked);
+        self
+    }
+
+    fn mark(mut self) -> Self {
+        self.marked.append(&mut self.kept);
+        self
+    }
+
+    fn unmark(mut self) -> Self {
+        self.kept.append(&mut self.marked);
+        self
+    }
+
+    fn any(self) -> Self {
+        let any = !self.kept.is_empty() || !self.marked.is_empty();
+        Self {
+            kept: any.then_some(None).into_iter().collect(),
+            marked: match self.marked.is_empty() {
+                true => Vec::new(),
+                false => vec![None],
+            },
+        }
+    }
+}
+
+/// Whether two series can be the same but for their names, one of which is
+/// marked, so that dropping it at once would take the two for one.
+fn meet(names: &[Option<&str>], marked: &[Option<&str>], same: bool) -> bool {
+    let either = |a: &Option<&str>, b: &Option<&str>| a.is_none() || b.is_none();
+    names.iter().any(|a| {
+        let mut marked = marked.iter();
+        marked.any(|b| either(a, b) || (a == b) == same)
+    })
+}
+
+/// Whether one side can keep the name of a series that the other side drops.
+/// `or` has to answer such a series once, so it needs the names on both sides.
+pub fn sides_disagree(lhs: &ast::Expr, rhs: &ast::Expr) -> bool {
+    let (lhs, rhs) = (MetricNames::of(lhs), MetricNames::of(rhs));
+    meet(&lhs.kept, &rhs.marked, true) || meet(&rhs.kept, &lhs.marked, true)
+}
+
+/// Whether dropping the marked names at once can leave two series of `expr`
+/// alike. A set operator, which holds a series by its labels, would lose one.
+pub fn names_tell_apart(expr: &ast::Expr) -> bool {
+    let names = MetricNames::of(expr);
+    meet(&names.kept, &names.marked, false) || meet(&names.marked, &names.marked, false)
 }
 
 /// The `labels` struct of an operator that sets `DropName: true` on every
@@ -126,18 +305,33 @@ pub fn value(input: &[String], marked: bool) -> Expr {
     }
 }
 
-/// A group's mark, upstream's `groupedAggregation.dropName`: set if any
-/// member that answered was marked. Upstream decides it per step; one mark
-/// per output row cannot, so a range query takes it over the whole row.
-pub fn any_marked(histograms: bool) -> Expr {
-    let answered = |column| cardinality(col(column)).gt(lit(0u64));
-    max(get_field(col(LABELS), DROP_NAME))
-        .filter(match histograms {
-            true => answered(SAMPLES).or(answered(HISTOGRAMS)),
-            false => answered(SAMPLES),
-        })
-        .build()
-        .expect("a filtered max is a well formed aggregate")
+/// The mark of an aggregation's group. Upstream decides it anew at each step,
+/// set if any member that answers there is marked, and a series keeps what the
+/// last step said. So the rows of a group have to be those of the whole query.
+pub fn last_marked(histograms: bool) -> Expr {
+    let last = |column| get_field(array_element(col(column), lit(-1i64)), TIMESTAMP);
+    let last = match histograms {
+        // `greatest` skips NULL, the last of no samples.
+        true => greatest(vec![last(SAMPLES), last(HISTOGRAMS)]),
+        false => last(SAMPLES),
+    };
+    let mark = get_field(col(LABELS), DROP_NAME);
+    // `DROP` sorts after "".
+    last_value(
+        mark.clone(),
+        vec![last.sort(true, true), mark.sort(true, true)],
+    )
+}
+
+/// `value` of the row that is first by `order`, of those with a sample or a
+/// histogram: a series that answers nothing is not there.
+pub fn first_that_answers(value: Expr, order: Expr) -> Expr {
+    let answers = |column| cardinality(col(column)).gt(lit(0u64));
+    let answers = answers(SAMPLES).or(answers(HISTOGRAMS));
+    first_value(
+        value,
+        vec![answers.sort(false, false), order.sort(true, true)],
+    )
 }
 
 /// `cleanupMetricLabels`: `promql_drop_name(labels, all)`, the metadata
@@ -274,6 +468,58 @@ mod tests {
         assert!(!reads.any_in(&s(&["__name__", "__type__", "__unit__"])));
         assert!(Reads::kept_by(&s(&["__type__"]), true).any_in(&s(&["__type__"])));
         assert!(Reads::named(&s(&["__name__"])).any_in(&s(&["__name__"])));
+    }
+
+    #[test]
+    fn only_a_name_kept_and_dropped_makes_the_sides_disagree() {
+        for (query, disagree) in [
+            ("x or abs(x)", true),
+            ("abs(x) or x", true),
+            ("x or x", false),
+            ("abs(x) or -x", false),
+            ("x or rate(y[5m])", false),
+            ("rate(x[5m]) or vector(0)", false),
+            ("x or sum by (a) (abs(x))", false),
+            (r#"x or abs({a="1"})"#, true),
+            (r#"x or abs({"x"})"#, true),
+            (r#"x or abs({__name__=~"y"})"#, true),
+            ("x or sum by (__name__) (abs(x))", true),
+            ("(x or abs(y)) or y", true),
+            ("x or (abs(x) and y)", true),
+            ("x or (y and abs(x))", false),
+            ("x or (abs(y) == on (a) y)", false),
+            ("abs(y) or (abs(y) == on (a) y)", true),
+            (r#"x or label_replace(abs(y), "a", "b", "", "")"#, true),
+            ("x or y * 2", false),
+            ("x or topk(1, x > bool 2)", true),
+            ("x or (abs(x) > 2)", true),
+            ("x or (x > 2)", false),
+        ] {
+            let ast::Expr::Binary(b) = promql_parser::parse_expr(query).unwrap() else {
+                panic!("{query} is not a binary expression")
+            };
+            assert_eq!(sides_disagree(&b.lhs, &b.rhs), disagree, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_needed_where_a_side_has_several() {
+        for (query, needed) in [
+            ("rate(x[5m])", false),
+            ("x", false),
+            (r#"{__name__=~"x|y"}"#, false),
+            (r#"rate({__name__=~"x|y"}[5m])"#, true),
+            (r#"rate({a="1"}[5m])"#, true),
+            ("rate(x[5m]) or rate(x[1m])", false),
+            ("rate(x[5m]) or rate(y[5m])", true),
+            ("rate(x[5m]) or y", true),
+            ("x or y", false),
+            (r#"sum by (a) (rate({a="1"}[5m]))"#, false),
+            ("vector(1)", false),
+        ] {
+            let expr = promql_parser::parse_expr(query).unwrap();
+            assert_eq!(names_tell_apart(&expr), needed, "{query}");
+        }
     }
 
     #[test]

@@ -39,8 +39,9 @@ use std::time::Duration;
 use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable, TableProvider};
-use datafusion::functions::core::expr_fn::get_field;
+use datafusion::functions::core::expr_fn::{get_field, named_struct};
 use datafusion::functions::string::expr_fn::concat_ws;
+use datafusion::functions_aggregate::expr_fn::array_agg;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
     AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, UnaryExpr,
@@ -246,7 +247,7 @@ async fn plan_grid(
         Some(ms) => planner.matrix(ms).await?,
         None => {
             let above = Above {
-                reads: Some(Reads::default()),
+                reads: Some(Reads::result()),
                 ..Above::default()
             };
             planner.expr(expr, above).await?
@@ -420,8 +421,18 @@ const BINARY_STAGE: &str = "binary";
 /// produces can be spelled this way.
 const PAIRS: &str = "__pairs__";
 
+/// The same for the rows of a series, one per block.
+const ROWS: &str = "__rows__";
+
 /// The same for the series that `topk` and its like choose from a group.
 pub(crate) const CHOSEN: &str = "__chosen__";
+
+/// The labels of a series. The mark is not one: series that differ in it alone
+/// are the same.
+fn unmarked(names: &[String]) -> Vec<String> {
+    let labels = names.iter().filter(|name| *name != DROP_NAME);
+    labels.cloned().collect()
+}
 
 /// `column` of the series in the list `of`, once `Unnest` has opened it.
 fn unnested(of: &str, column: &str) -> datafusion::logical_expr::Expr {
@@ -1016,6 +1027,7 @@ impl Planner<'_> {
             Some(vector) => {
                 let above = Above {
                     func: Some(func.as_str()),
+                    reads: above.reads.map(Reads::below_mark),
                     ..above
                 };
                 match func {
@@ -1082,6 +1094,10 @@ impl Planner<'_> {
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
         let (vector, scalars) = call.args.split_last().expect("check_call holds the arity");
+        let above = Above {
+            reads: above.reads.map(Reads::below_mark),
+            ..above
+        };
         let mut args = [None; 2];
         for (arg, scalar) in args.iter_mut().zip(scalars) {
             *arg = Some(self.constant(scalar, &format!("the {} function", func.as_str()))?);
@@ -1229,10 +1245,15 @@ impl Planner<'_> {
         let read = |label: &str| labels::field(&input.label_names, label);
         // Writing `__name__` keeps it: `DropName = false`, but for
         // `label_replace` only on the rows its regex matched.
-        let rewrites_mark =
-            dst == METRIC_NAME && (input.marked || drop_name::has_mark(&input.label_names));
+        // The regex says the same of all rows where they lack its source.
+        let has = |label: &str| input.label_names.iter().any(|name| name == label);
+        let matches_none = matches!(&value, Value::Replace { src, regex, .. }
+            if !has(src) && !regex.is_match(""));
+        let rewrites_mark = dst == METRIC_NAME
+            && !matches_none
+            && (input.marked || drop_name::has_mark(&input.label_names));
         let mark_value = match (&value, rewrites_mark) {
-            (Value::Replace { src, regex, .. }, true) => Some(relabel::call(
+            (Value::Replace { src, regex, .. }, true) if has(src) => Some(relabel::call(
                 read(src),
                 drop_name::value(&input.label_names, input.marked),
                 regex.clone(),
@@ -1279,14 +1300,16 @@ impl Planner<'_> {
                 .collect(),
         );
         // A label the input lacks leaves distinct series distinct.
-        let may_collide = input.label_names.iter().any(|label| label == dst);
+        let may_collide = has(dst);
+        let merges = input.histograms && may_collide;
         let stage = self.stage(name);
+        let mut columns = with_histograms(canonical(labels_expr.alias(LABELS)), input.histograms);
+        if merges && drop_name::has_mark(&label_names) {
+            columns.push(read(dst).alias(REPLACED));
+        }
         let plan = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
-            .project(with_histograms(
-                canonical(labels_expr.alias(LABELS)),
-                input.histograms,
-            ))?
+            .project(columns)?
             .build()?;
         let relabelled = Planned {
             histograms: input.histograms,
@@ -1297,40 +1320,79 @@ impl Planner<'_> {
         // Upstream's `mergeSeriesWithSameLabelset` runs here and errors on
         // a collision with shared timestamps. Without histograms this engine
         // defers it to `labelset::finalize`, so `count` above a collision
-        // counts both. With them the deferral would lose collisions: an
-        // operator above drops the samples of one kind.
-        match relabelled.histograms && may_collide {
+        // counts both, and two series that take turns stay two if their marks
+        // differ. With them the deferral would lose collisions: an operator
+        // above drops the samples of one kind.
+        match merges {
+            // Upstream keeps the mark of the first series it was given. The
+            // series of a group differ in the replaced label alone.
             true => self.merge_series(relabelled),
             false => Ok(relabelled),
         }
     }
 
-    /// One row per label set and block, see [`merge_series`].
-    fn merge_series(&self, input: Planned) -> Result<Planned, EngineError> {
+    /// One row per label set and block, see [`merge_series`]. Rows that carry a
+    /// mark also have [`REPLACED`], and the first by it gives a series its mark.
+    fn merge_series(&mut self, input: Planned) -> Result<Planned, EngineError> {
+        let per_row = drop_name::has_mark(&input.label_names);
         // Two series of one selection answer a step in the same block.
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
         let mut aggregates = vec![merge_series::call().alias(BOTH)];
-        // The mark is not a label: series that differ in it alone collide.
-        let keys: Vec<String> = input
-            .label_names
-            .iter()
-            .filter(|name| *name != DROP_NAME)
-            .cloned()
-            .collect();
-        group.extend(labels::group_exprs(&keys));
-        if drop_name::has_mark(&input.label_names) {
-            let mark = drop_name::any_marked(input.histograms);
-            aggregates.push(mark.alias(labels::group_alias(DROP_NAME)));
+        group.extend(labels::group_exprs(&unmarked(&input.label_names)));
+        let mut columns = canonical(labels::regroup(&input.label_names).alias(LABELS));
+        columns[1] = get_field(col(BOTH), SAMPLES).alias(SAMPLES);
+        columns.push(get_field(col(BOTH), HISTOGRAMS).alias(HISTOGRAMS));
+        if per_row {
+            let mark = labels::field(&input.label_names, DROP_NAME);
+            aggregates.push(
+                drop_name::first_that_answers(mark, col(REPLACED))
+                    .alias(labels::group_alias(DROP_NAME)),
+            );
+            aggregates
+                .push(drop_name::first_that_answers(col(REPLACED), col(REPLACED)).alias(REPLACED));
+            columns.push(col(REPLACED));
         }
         let plan = LogicalPlanBuilder::from(input.plan)
             .aggregate(group, aggregates)?
-            .project(vec![
-                labels::regroup(&input.label_names).alias(LABELS),
-                get_field(col(BOTH), SAMPLES).alias(SAMPLES),
-                col(BLOCK_START),
-                col(BLOCK_END),
-                get_field(col(BOTH), HISTOGRAMS).alias(HISTOGRAMS),
-            ])?
+            .project(columns)?
+            .build()?;
+        let merged = Planned { plan, ..input };
+        if !per_row {
+            return Ok(merged);
+        }
+        let mark = labels::field(&merged.label_names, DROP_NAME);
+        self.settle_marks(merged, drop_name::first_that_answers(mark, col(REPLACED)))
+    }
+
+    /// Give the rows of a series, one per block, the mark that the aggregate
+    /// `mark` answers over all of them. The rows stay apart: an operator above
+    /// may hold every step from the first to the last of a row.
+    fn settle_marks(
+        &mut self,
+        input: Planned,
+        mark: datafusion::logical_expr::Expr,
+    ) -> Result<Planned, EngineError> {
+        let mut names = vec![SAMPLES, BLOCK_START, BLOCK_END];
+        if input.histograms {
+            names.push(HISTOGRAMS);
+        }
+        let row = named_struct(names.iter().flat_map(|n| [lit(*n), col(*n)]).collect());
+        let mut columns = vec![labels::regroup(&input.label_names).alias(LABELS)];
+        columns.extend(names.iter().map(|name| unnested(ROWS, name)));
+        let stage = self.stage("marks");
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .alias(stage)?
+            .aggregate(
+                labels::group_exprs(&unmarked(&input.label_names)),
+                vec![
+                    array_agg(row).alias(ROWS),
+                    mark.alias(labels::group_alias(DROP_NAME)),
+                ],
+            )?
+            // The list, then the struct in it, as for `PAIRS`.
+            .unnest_column(Column::new_unqualified(ROWS))?
+            .unnest_column(Column::new_unqualified(ROWS))?
+            .project(columns)?
             .build()?;
         Ok(Planned { plan, ..input })
     }
@@ -1359,7 +1421,11 @@ impl Planner<'_> {
         match u.op {
             ItemType::Add => self.expr(&u.expr, above).await,
             ItemType::Sub => {
-                let input = self.expr(&u.expr, above).await?;
+                let below = Above {
+                    reads: above.reads.map(Reads::below_mark),
+                    ..above
+                };
+                let input = self.expr(&u.expr, below).await?;
                 self.negate(input, above.reads)
             }
             op => Err(EngineError::Unsupported(format!("the unary {op} operator"))),
@@ -1445,7 +1511,10 @@ impl Planner<'_> {
         let what = format!("the {} operator", op.as_str());
         let value = self.constant(scalar, &what)?;
         let above = Above {
-            reads,
+            reads: match op.drops_metric_name(return_bool) {
+                true => reads.map(Reads::below_mark),
+                false => reads,
+            },
             ..Above::default()
         };
         // The other operators have no meaning between a histogram and a float,
@@ -1525,6 +1594,20 @@ impl Planner<'_> {
         // of the right-hand side's. A comparison keeps its operands' marks
         // (`DropName: returnBool`), so the result reads all of them.
         let signature = Reads::kept_by(&matching.labels, matching.on);
+        // The rows of a set operator are series, so it needs the names that
+        // tell them apart, whatever is read above.
+        let is_or = op == binary::Op::Or;
+        let reads = reads.filter(|reads| {
+            !(self.delayed_name_removal
+                && op.is_set()
+                && (is_or && reads.series() && drop_name::sides_disagree(&b.lhs, &b.rhs)
+                    || drop_name::names_tell_apart(&b.lhs)
+                    || is_or && drop_name::names_tell_apart(&b.rhs)))
+        });
+        let reads = match op.is_set() {
+            true => reads.map(Reads::below_set),
+            false => reads,
+        };
         let (lhs_reads, rhs_reads) = match op {
             binary::Op::Or => (
                 reads.map(|r| r.or(signature)),
@@ -2098,6 +2181,10 @@ impl Planner<'_> {
         let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
         // The block leads the key, so each group is one block's partials
         // and leaves when the block does.
+        // A group keeps a metadata label only if `by` names it.
+        let keeps_metadata = drop_name::has_metadata(&keys);
+        let marked = keeps_metadata && input.marked;
+        let per_row = keeps_metadata && drop_name::has_mark(&input.label_names);
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
         group.extend(labels::group_exprs(&keys));
         let call = match fold {
@@ -2113,14 +2200,10 @@ impl Planner<'_> {
             .alias(SAMPLES),
         };
         let mut aggregates = vec![call];
-        // A group keeps a metadata label only if `by` names it; then the
-        // group is marked if any member was.
-        let keeps_metadata = drop_name::has_metadata(&keys);
-        let marked = keeps_metadata && input.marked;
         let mut label_names = keys;
-        if keeps_metadata && drop_name::has_mark(&input.label_names) {
+        if per_row {
             aggregates.push(
-                drop_name::any_marked(input.histograms).alias(labels::group_alias(DROP_NAME)),
+                drop_name::last_marked(input.histograms).alias(labels::group_alias(DROP_NAME)),
             );
             label_names = drop_name::with_mark(&label_names);
         }
@@ -2133,12 +2216,20 @@ impl Planner<'_> {
             .aggregate(group, aggregates)?
             .project(columns)?
             .build()?;
-        Ok(Planned {
+        let answer = Planned {
             histograms: input.histograms,
             plan,
             label_names,
             marked,
-        })
+        };
+        // The last block that answers decides the mark for the whole query.
+        match per_row {
+            true => {
+                let mark = drop_name::last_marked(answer.histograms);
+                self.settle_marks(answer, mark)
+            }
+            false => Ok(answer),
+        }
     }
 }
 
@@ -2146,6 +2237,9 @@ impl Planner<'_> {
 /// of its own: the optimizer moves field accesses through projections by name,
 /// and would take it for the list of the same name.
 const BOTH: &str = "samples_and_histograms";
+
+/// The label that `label_replace` or `label_join` wrote, as it was before.
+const REPLACED: &str = "replaced";
 
 /// The canonical columns with the one block [`Planner::scalar_series`]
 /// uses too. Two operands' edges need not agree, since a selector's offset

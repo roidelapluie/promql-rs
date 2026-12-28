@@ -1,6 +1,8 @@
 //! Delayed `__name__` removal end to end: each operator either marks a
 //! series or keeps its mark, and only the result drops the metadata labels.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use promql_engine::{Engine, EngineOptions, InstantResult, MemorySeriesSource, RangeQuery};
@@ -436,4 +438,375 @@ fn a_mark_does_not_order_an_instant_answer() {
             assert_eq!(pods(&query), ["a", "z"], "{query}");
         }
     }
+}
+
+/// The series over eleven steps, each with the minutes it has a sample at.
+/// The expected answers are those of Prometheus's engine at ccdfcea8.
+fn series(query: &str) -> Vec<(Labels, Vec<i64>)> {
+    let lines = [
+        r#"x{a="q"} 1 2 3 stale stale 6"#,
+        r#"x{a="r"} 1 2 3 4 5 6"#,
+        r#"long{a="q"} 1 2 3 4 stale"#,
+        r#"long{a="r"} 1 2 stale"#,
+        r#"early{a="q"} 1 2 stale"#,
+        r#"early{a="r"} _x5 5 6 7 stale"#,
+        r#"late{a="q"} _x5 5 6 7 stale"#,
+        r#"late{a="r"} 1 2 stale"#,
+        r#"h{a="q"} {{sum:1 count:1}} {{sum:2 count:1}} stale"#,
+        r#"early_h{a="q"} {{sum:1 count:1}}x1 stale"#,
+        r#"early_h{a="r"} _x5 {{sum:5 count:1}}x1 stale"#,
+        r#"late_h{a="q"} _x5 {{sum:5 count:1}}x1 stale"#,
+        r#"late_h{a="r"} {{sum:1 count:1}}x1 stale"#,
+        r#"one{a="q"} {{sum:1 count:1}}x1 stale"#,
+        r#"two{a="q"} _x5 {{sum:5 count:1}}x1 stale"#,
+        r#"t{__type__="counter", a="q"} 1 2 stale"#,
+        r#"t{__type__="counter", a="r"} _x5 5 6 7 stale"#,
+    ];
+    let descriptions: Vec<_> = lines
+        .iter()
+        .map(|line| promql_parser::parse_series_desc(line).expect("series line parses"))
+        .collect();
+    let whole = MemorySeriesSource::from_descriptions(&descriptions, 60.0);
+    let blocks = MemorySeriesSource::from_descriptions(&descriptions, 60.0)
+        .blocks(NonZeroU64::new(120_000).unwrap());
+    let [whole, blocks] = [whole, blocks].map(|source| {
+        let batches = engine(true)
+            .range_query(&source, query, &RangeQuery::new(0, AT_MS, 60_000))
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        // A series is a row per block.
+        let mut series: BTreeMap<Labels, Vec<i64>> = BTreeMap::new();
+        for s in promql_engine::series::decode(&batches).expect("the canonical shape decodes") {
+            let labels = s
+                .labels()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let minutes = series.entry(labels).or_default();
+            minutes.extend(s.timestamps().iter().map(|t| t / 60_000));
+            minutes.extend(s.histograms().iter().map(|(t, _)| t / 60_000));
+            minutes.sort();
+        }
+        series.into_iter().collect::<Vec<_>>()
+    });
+    assert_eq!(whole, blocks, "{query}");
+    whole
+}
+
+/// The two sides give one series, named by the sample that starts it.
+#[test]
+fn or_answers_one_series_for_labels_both_sides_have() {
+    let x = |a, minutes: &[i64]| (labels(&[("__name__", "x"), ("a", a)]), minutes.to_vec());
+    assert_eq!(
+        series("x or abs(x offset 1m)"),
+        [
+            x("q", &[0, 1, 2, 3, 5, 6, 7, 8, 9, 10]),
+            x("r", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        ]
+    );
+    // The marked side starts it here.
+    assert_eq!(
+        series(r#"abs(long{a="r"}) or long"#),
+        [
+            (
+                labels(&[("__name__", "long"), ("a", "q")]),
+                vec![0, 1, 2, 3]
+            ),
+            (labels(&[("a", "r")]), vec![0, 1]),
+        ]
+    );
+    assert_eq!(
+        series(r#"abs(early{a="q"}) or early{a="q"} offset 1m"#),
+        [(labels(&[("a", "q")]), vec![0, 1, 2])]
+    );
+    assert_eq!(
+        series("h or (h offset 1m) * 2"),
+        [(labels(&[("__name__", "h"), ("a", "q")]), vec![0, 1, 2])]
+    );
+    assert_eq!(
+        series("count by (__name__) (x or abs(x offset 1m))"),
+        [(labels(&[("__name__", "x")]), (0..=10).collect::<Vec<i64>>())]
+    );
+}
+
+/// The mark is that of the last step the group answers.
+#[test]
+fn an_aggregation_by_name_takes_the_mark_of_its_last_step() {
+    let named = |name| labels(&[("__name__", name)]);
+    for (query, expected) in [
+        (
+            r#"sum by (__name__) (long{a="q"} or abs(long{a="r"}))"#,
+            named("long"),
+        ),
+        (
+            r#"sum by (__name__) (abs(long{a="q"}) or long{a="r"})"#,
+            vec![],
+        ),
+        (
+            r#"sum by (__name__) (early{a="q"} or abs(early{a="r"}))"#,
+            vec![],
+        ),
+        (
+            r#"sum by (__name__) (abs(early{a="q"}) or early{a="r"})"#,
+            named("early"),
+        ),
+        (
+            r#"count by (__name__) (early_h{a="q"} * 1 or early_h{a="r"})"#,
+            named("early_h"),
+        ),
+        // The members come in one block each.
+        (
+            r#"sum by (__type__) (label_replace(sum by (__type__, a) (abs(t)), "__name__", "n", "a", "q"))"#,
+            vec![],
+        ),
+        (
+            r#"sum by (__type__) (label_replace(sum by (__type__, a) (abs(t)), "__name__", "n", "a", "r"))"#,
+            labels(&[("__type__", "counter")]),
+        ),
+        (
+            r#"count by (__name__) (early_h{a="q"} or early_h{a="r"} * 1)"#,
+            vec![],
+        ),
+    ] {
+        let answer = series(query);
+        assert_eq!(answer.len(), 1, "{query}: {answer:?}");
+        assert_eq!(answer[0].0, expected, "{query}");
+    }
+}
+
+/// `label_replace` merges series that take turns under one label set. The first
+/// series names the result, not the one with the earliest sample. Here that is
+/// the first by its labels; Prometheus takes them as its storage has them, and
+/// after `or` in no set order. The answers are those for sorted series.
+#[test]
+fn a_relabel_takes_the_mark_of_the_first_series() {
+    for (name, keeps) in [
+        ("early_h", "q"),
+        ("late_h", "q"),
+        ("early_h", "r"),
+        ("late_h", "r"),
+    ] {
+        let named = format!(
+            r#"label_replace(sum_over_time({name}[1m]), "__name__", "{name}", "a", "{keeps}")"#
+        );
+        for query in [
+            format!(r#"label_replace({named}, "a", "b", "", "")"#),
+            format!(r#"label_join({named}, "a", "", "none")"#),
+        ] {
+            let answer = series(&query);
+            assert_eq!(answer.len(), 1, "{query}: {answer:?}");
+            let has_name = answer[0].0.iter().any(|(label, _)| label == "__name__");
+            assert_eq!(has_name, keeps == "q", "{query}");
+        }
+    }
+    // `one` is the first, and only the series that the regex matches keeps its
+    // name.
+    let one_or_two = r#"sum_over_time({__name__=~"one|two"}[1m])"#;
+    for (to, from, name) in [
+        ("one", "two", vec![]),
+        ("two", "one", vec![("__name__", "two")]),
+    ] {
+        let query =
+            format!(r#"label_replace({one_or_two}, "__name__", "{to}", "__name__", "{from}")"#);
+        let expected = labels(&[name, vec![("a", "q")]].concat());
+        assert_eq!(series(&query), [(expected, vec![0, 1, 5, 6])], "{query}");
+    }
+    assert_eq!(
+        series(r#"label_replace(h or (h offset 1m) * 2, "a", "b", "", "")"#),
+        [(labels(&[("__name__", "h"), ("a", "b")]), vec![0, 1, 2])]
+    );
+}
+
+/// Two metrics on one side of a set operator stay two series under a call that
+/// drops their names, and fail the query only if the result has them both.
+#[test]
+fn a_set_operator_does_not_take_two_metrics_for_one_series() {
+    let both = r#"abs({__name__=~"x|long", a="r"})"#;
+    let two = |query: &str| {
+        let answer = series(query);
+        assert_eq!(answer.len(), 1, "{query}: {answer:?}");
+        answer[0].1.clone()
+    };
+    for query in [
+        format!("count by (a) ({both} and x) == 2"),
+        format!("count by (a) ({both} unless early_h) == 2"),
+        format!(r#"count by (a) ({both} or vector(1)) == 2"#),
+        format!("count by (a) (h or {both}) == 2"),
+    ] {
+        assert_eq!(two(&query), [0, 1], "{query}");
+    }
+    let source = MemorySeriesSource::from_descriptions(
+        &[r#"x{a="r"} 1"#, r#"long{a="r"} 1"#]
+            .map(|line| promql_parser::parse_series_desc(line).unwrap()),
+        60.0,
+    );
+    let error = engine(true)
+        .range_query(
+            &source,
+            &format!("{both} and x"),
+            &RangeQuery::new(0, 0, 60_000),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("same labelset"), "{error}");
+}
+
+/// The regex of a rename that reads no label the series have says the same of
+/// all of them.
+#[test]
+fn a_rename_that_reads_no_label_names_all_or_none() {
+    let t = ("__type__", "counter");
+    for (src, regex, expected) in [
+        ("", "", vec![("__name__", "w"), t, ("a", "1")]),
+        ("missing", ".*", vec![("__name__", "w"), t, ("a", "1")]),
+        ("", "nomatch", vec![("a", "1")]),
+    ] {
+        let query =
+            format!(r#"label_replace(rate(x{{a="1"}}[5m]), "__name__", "w", "{src}", "{regex}")"#);
+        assert_eq!(label_sets(&query), [labels(&expected)], "{query}");
+    }
+}
+
+/// `label_join` gives two series one label set. Whatever their marks, `or` does
+/// not answer two samples at one step.
+#[test]
+fn or_refuses_two_marks_at_one_step() {
+    let source = MemorySeriesSource::from_descriptions(
+        &[r#"x{a="q"} 1"#, r#"x{a="r"} 1"#, r#"y 1"#]
+            .map(|line| promql_parser::parse_series_desc(line).unwrap()),
+        60.0,
+    );
+    let query = r#"count(label_join(x{a="q"} or abs(x{a="r"}), "a", "") or y)"#;
+    let error = engine(true)
+        .range_query(&source, query, &RangeQuery::new(0, 0, 60_000))
+        .unwrap_err();
+    assert!(error.to_string().contains("same labelset"), "{error}");
+}
+
+/// The answer over `lines`, a series per label set, with the minutes that have a
+/// float or a histogram. `block_ms` splits the source.
+fn answer(
+    lines: &[&str],
+    query: &str,
+    (end_min, block_ms): (i64, Option<u64>),
+    delayed: bool,
+) -> Result<Vec<(Labels, Vec<i64>)>, String> {
+    let descriptions: Vec<_> = lines
+        .iter()
+        .map(|line| promql_parser::parse_series_desc(line).expect("series line parses"))
+        .collect();
+    let mut source = MemorySeriesSource::from_descriptions(&descriptions, 60.0);
+    if let Some(ms) = block_ms {
+        source = source.blocks(NonZeroU64::new(ms).unwrap());
+    }
+    let batches = engine(delayed)
+        .range_query(
+            &source,
+            query,
+            &RangeQuery::new(0, end_min * 60_000, 60_000),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows: Vec<_> = promql_engine::series::decode(&batches)
+        .expect("the canonical shape decodes")
+        .iter()
+        .map(|s| {
+            let names = s.labels().map(|(k, v)| (k.to_string(), v.to_string()));
+            let floats = s.timestamps().iter().map(|t| t / 60_000);
+            let minutes = floats.chain(s.histograms().iter().map(|(t, _)| t / 60_000));
+            (names.collect(), minutes.collect())
+        })
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+/// `sum` has no answer for `q`, which has a float and a histogram, so `q` is not
+/// there to be the first series of the relabel above.
+#[test]
+fn a_series_without_samples_does_not_name_a_relabel() {
+    let lines = [
+        r#"x{a="q", i="1"} 1"#,
+        r#"x{a="q", i="2"} {{sum:1 count:1}}"#,
+        r#"y{a="r"} {{sum:1 count:1}}"#,
+    ];
+    let query = r#"label_join(sum by (__name__, a) (x or label_replace(y, "__name__", "x", "", "") * 1), "a", "")"#;
+    assert_eq!(
+        answer(&lines, query, (0, None), true),
+        Ok(vec![(vec![], vec![0])])
+    );
+}
+
+/// The second block has a float and a histogram at its one step, so `sum` has no
+/// answer there and the first block names the series.
+#[test]
+fn a_block_without_an_answer_does_not_name_an_aggregation() {
+    let lines = [
+        r#"t{__type__="counter", a="q"} 1 1"#,
+        r#"t{__type__="counter", a="r"} _ {{sum:1 count:1}}"#,
+    ];
+    for t in ["sum by (__type__, a) (t * 1)", "t * 1"] {
+        let query = format!(r#"sum by (__type__) (label_replace({t}, "__name__", "n", "a", "q"))"#);
+        assert_eq!(
+            answer(&lines, &query, (1, Some(60_000)), true),
+            Ok(vec![(labels(&[("__type__", "counter")]), vec![0])]),
+            "{query}"
+        );
+    }
+}
+
+/// An operand of `or` that answers nothing leaves the other as it is, whether
+/// the store has its series or not.
+#[test]
+fn or_settles_the_marks_of_one_side_alone() {
+    let lines = [
+        r#"x{a="q"} 1 stale 1 stale"#,
+        r#"x{a="r"} stale 1 stale 1"#,
+        "y 1 1 1 1",
+    ];
+    let one = r#"label_join(label_replace(x * 1, "__name__", "x", "a", "q"), "a", "")"#;
+    let named = Ok(vec![(labels(&[("__name__", "x")]), vec![0, 1, 2, 3])]);
+    for query in [
+        format!("{one} or y"),
+        format!("{one} or absent_metric"),
+        format!("absent_metric or {one}"),
+        format!("{one} unless absent_metric"),
+    ] {
+        assert_eq!(answer(&lines, &query, (3, None), true), named, "{query}");
+    }
+}
+
+/// With the option off, the reserved label is one like any other.
+#[test]
+fn a_query_that_writes_the_reserved_label_is_as_before_with_the_option_off() {
+    let lines = [r#"x{a="q"} 1"#, r#"x{a="r"} 2"#, "y 3"];
+    let query =
+        r#"count(label_join(label_join(x, "__promql_drop_name__", "", "a"), "a", "") or y) == 2"#;
+    assert_eq!(
+        answer(&lines, query, (0, None), false),
+        Ok(vec![(vec![], vec![0])])
+    );
+}
+
+/// Series that differ in their type alone are two under a set operator, and a
+/// name that only the query gives is known to both sides of `or`.
+#[test]
+fn a_set_operator_knows_a_series_by_all_its_metadata() {
+    let lines = [r#"x{__type__="counter"} 1"#, r#"x{__type__="gauge"} 2"#];
+    let two = Ok(vec![(vec![], vec![0])]);
+    for query in [
+        "count(abs(x) and vector(1)) == 2",
+        "count(abs(x) unless absent_metric) == 2",
+        "count(abs(-x) and vector(1)) == 2",
+        "count(vector(1) or on (a) abs(x)) == 1",
+    ] {
+        assert_eq!(answer(&lines, query, (0, None), true), two, "{query}");
+    }
+    let named =
+        |v: &str| format!(r#"label_replace(vector(time()) {v} 60, "__name__", "x", "", "")"#);
+    assert_eq!(
+        answer(
+            &[],
+            &format!("{} or abs({})", named("<"), named(">=")),
+            (1, None),
+            true
+        ),
+        Ok(vec![(labels(&[("__name__", "x")]), vec![0, 1])])
+    );
 }

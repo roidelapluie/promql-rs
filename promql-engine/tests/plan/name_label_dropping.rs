@@ -26,7 +26,7 @@ fn a_rewrite_reads_the_name_a_range_function_marked() {
 
 /// The sides of `or` disagree, so the mark becomes the per-row
 /// `__promql_drop_name__` label, and `sum by (__name__)` carries it on as
-/// a group's `max` over the members that answered.
+/// the mark of the last step that a member answered.
 #[test]
 fn grouping_by_name_over_sides_that_disagree() {
     let case = Case::new(RANGE, &[r#"http_requests_total{job="api"} 0"#]);
@@ -38,15 +38,24 @@ fn grouping_by_name_over_sides_that_disagree() {
     );
 }
 
-/// Nothing over `or` reads the name and `or` matches without it, so
-/// `rate` drops it at once and no per-row mark is planned.
+/// Nothing over `or` reads the name and its sides have no series in common, so
+/// `rate` drops it at once and no per-row mark is planned. With one metric on
+/// both sides `or` has to know a series by its name.
 #[test]
 fn or_at_the_root_drops_a_side_name_at_once() {
-    let case = Case::new(RANGE, &[r#"http_requests_total{job="api"} 0"#]);
-    let query = r#"http_requests_total or rate(http_requests_total[5m])"#;
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"http_requests_total{job="api"} 0"#,
+            r#"errors_total{job="api"} 0"#,
+        ],
+    );
+    let query = r#"http_requests_total or rate(errors_total[5m])"#;
     let plan = case.plan(query);
     assert!(!plan.contains("__promql_drop_name__"), "{plan}");
     assert_snapshot!("or_at_the_root_drops_a_side_name_at_once", plan, query);
+    let same = case.plan("http_requests_total or rate(http_requests_total[5m])");
+    assert!(same.contains("__promql_drop_name__"), "{same}");
 }
 
 /// `and` hands back none of its right-hand rows, so their name goes at

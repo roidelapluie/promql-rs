@@ -1,6 +1,6 @@
 ---
 source: promql-engine/tests/plan/name_label_dropping.rs
-expression: "http_requests_total or rate(http_requests_total[5m])"
+expression: "http_requests_total or rate(errors_total[5m])"
 ---
 Projection: promql_unnested(__pairs__.labels), promql_unnested(__pairs__.samples), TimestampMillisecond(-9223372036854775808, None), TimestampMillisecond(9223372036854775807, None)
   Unnest: lists[] structs[__pairs__]
@@ -16,4 +16,4 @@ Projection: promql_unnested(__pairs__.labels), promql_unnested(__pairs__.samples
             SubqueryAlias: binary_1
               Projection: labels{job}
                 SeriesEval: rate(samples[5m], 600000..1200000 step 30s) per series per block
-                  TableScan: selector_1 http_requests_total
+                  TableScan: selector_1 errors_total

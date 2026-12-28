@@ -859,6 +859,14 @@ fn label_vec_heap_bytes(labels: &[String], cap: usize) -> usize {
     cap * std::mem::size_of::<String>() + labels.iter().map(String::capacity).sum::<usize>()
 }
 
+/// The labels before and after the one at `at`.
+fn around(labels: &[String], at: Option<usize>) -> (&[String], &[String]) {
+    match at {
+        Some(at) => (&labels[..at], &labels[at + 1..]),
+        None => (labels, &[]),
+    }
+}
+
 impl GroupState {
     fn intern_one(&mut self, labels: &[String]) -> i32 {
         if let Some(index) = self.one_pool.iter().position(|held| held == labels) {
@@ -1068,7 +1076,7 @@ impl GroupState {
     /// That is why upstream's "vector cannot contain metrics with the
     /// same labelset" has no way to happen here, and why merging by
     /// label set is safe.
-    fn sets(&self, config: &BinaryConfig) -> Vec<Bucket> {
+    fn sets(&self, config: &BinaryConfig) -> Result<Vec<Bucket>> {
         let mut lhs_count = 0usize;
         let mut rhs_count = 0usize;
         for series in &self.many {
@@ -1078,14 +1086,27 @@ impl GroupState {
                 rhs_count += 1;
             }
         }
-        // Skip the per-step scan when an entire side of the match group is empty.
+        // The mark is not a label: rows that differ in it alone are one series.
+        // With the option off a label of that name is one a query wrote.
+        let mark = config
+            .schema
+            .iter()
+            .position(|name| config.delayed_name_removal && name == drop_name::DROP_NAME);
+        // Skip the per-step scan when an entire side of the match group is
+        // empty. Rows that carry a mark still have to agree on it.
         match config.op {
-            Op::And if lhs_count == 0 || rhs_count == 0 => return Vec::new(),
-            Op::Unless if lhs_count == 0 => return Vec::new(),
-            Op::Unless if rhs_count == 0 => return self.copy_side_buckets(config, LHS),
-            Op::Or if lhs_count == 0 && rhs_count == 0 => return Vec::new(),
-            Op::Or if rhs_count == 0 => return self.copy_side_buckets(config, LHS),
-            Op::Or if lhs_count == 0 => return self.copy_side_buckets(config, RHS),
+            Op::And if lhs_count == 0 || rhs_count == 0 => return Ok(Vec::new()),
+            Op::Unless if lhs_count == 0 => return Ok(Vec::new()),
+            Op::Unless if rhs_count == 0 && mark.is_none() => {
+                return Ok(self.copy_side_buckets(config, LHS))
+            }
+            Op::Or if lhs_count == 0 && rhs_count == 0 => return Ok(Vec::new()),
+            Op::Or if rhs_count == 0 && mark.is_none() => {
+                return Ok(self.copy_side_buckets(config, LHS))
+            }
+            Op::Or if lhs_count == 0 && mark.is_none() => {
+                return Ok(self.copy_side_buckets(config, RHS))
+            }
             _ => {}
         }
 
@@ -1097,7 +1118,7 @@ impl GroupState {
             lhs_count
         };
         let mut buckets: Vec<Bucket> = Vec::with_capacity(bucket_cap);
-        let mut by_labels: HashMap<&[String], usize> = HashMap::with_capacity(bucket_cap);
+        let mut by_labels = HashMap::with_capacity(bucket_cap);
         let mut series_bucket: Vec<usize> = Vec::with_capacity(self.many.len());
         for series in &self.many {
             if config.op != Op::Or && series.side == RHS {
@@ -1106,7 +1127,7 @@ impl GroupState {
             }
             let cap = series.counts.iter().filter(|&&c| c > 0).count();
             let idx = *by_labels
-                .entry(series.labels.as_slice())
+                .entry(around(&series.labels, mark))
                 .or_insert_with(|| {
                     buckets.push(Bucket {
                         labels: series.labels.clone(),
@@ -1143,6 +1164,21 @@ impl GroupState {
                     continue;
                 }
                 let b = &mut buckets[series_bucket[idx]];
+                // `rangeEval` takes the mark of a series from the sample
+                // that starts it.
+                if let Some(mark) = mark {
+                    if b.timestamps.is_empty() {
+                        b.labels[mark].clone_from(&series.labels[mark]);
+                    }
+                    // A relabel below gave two series one label set, which
+                    // upstream refuses there.
+                    if b.claimed == Some(step) {
+                        return Err(DataFusionError::Execution(
+                            crate::labelset::SAME_LABELSET.into(),
+                        ));
+                    }
+                    b.claimed = Some(step);
+                }
                 b.timestamps.push(config.grid.timestamp(step));
                 b.lhs.push(series.values[step]);
             }
@@ -1150,7 +1186,7 @@ impl GroupState {
 
         buckets.retain(|bucket| !bucket.timestamps.is_empty());
         buckets.sort_by(|a, b| a.labels.cmp(&b.labels));
-        buckets
+        Ok(buckets)
     }
 
     /// The step grid walked once, in upstream's order: a duplicate on
@@ -1177,7 +1213,7 @@ impl GroupState {
         mut combine: impl FnMut(f64, f64) -> Result<Option<(f64, f64)>>,
     ) -> Result<Vec<Bucket>> {
         if config.op.is_set() {
-            return Ok(self.sets(config));
+            return self.sets(config);
         }
         let (fill_one, fill_many) = (config.matching.fill_one(), config.matching.fill_many());
         // Short-circuit match groups where a required side never arrived.
