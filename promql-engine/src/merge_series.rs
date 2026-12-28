@@ -415,7 +415,10 @@ impl GroupsAccumulator for Groups {
             to.rows.push((batch, at as u32));
             self.row_bytes += (to.rows.capacity() - before) * std::mem::size_of::<Row>();
             to.samples += samples;
-            self.largest = self.largest.max(to.samples);
+            // A row on its own is copied without being ordered.
+            if to.rows.len() > 1 {
+                self.largest = self.largest.max(to.samples);
+            }
             kept.push((0, row));
         }
         if kept.is_empty() {
@@ -544,6 +547,24 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_group_of_several_rows_is_charged_for_its_order() {
+        const HALF: i64 = 50_000;
+        let ts: Vec<_> = (0..2 * HALF).collect();
+        let (a, b) = ts.split_at(HALF as usize);
+        let size = |rows: &[(&[i64], &[i64])]| {
+            let mut groups = Groups::default();
+            let to = vec![0; rows.len()];
+            groups.update_batch(&columns(rows), &to, None, 1).unwrap();
+            groups.size()
+        };
+        let samples = ts.len() * std::mem::size_of::<(i64, f64)>();
+        let (one, two) = (size(&[(&ts, &[])]), size(&[(a, &[]), (b, &[])]));
+        // What is held, and the copy of it.
+        assert!(one < 2 * samples + samples / 2, "{one} for {samples}");
+        assert!(two >= 3 * samples, "{two} for {samples}");
     }
 
     /// One block after the other, each there before the last one is gone.

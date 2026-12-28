@@ -49,7 +49,7 @@ use datafusion::arrow::array::{
     new_empty_array, Array, ArrayData, ArrayRef, AsArray, Float64Array, ListArray, RecordBatch,
     StructArray, TimestampMillisecondArray, UInt64Array,
 };
-use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::interleave;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimestampMillisecondType};
 use datafusion::common::hash_utils::{create_hashes, RandomState};
@@ -229,11 +229,7 @@ impl GatherExec {
         }
         let held = MemoryConsumer::new(self.name()).register(context.memory_pool());
         let (table, copy) = (held.new_empty(), held.new_empty());
-        let ledger = Arc::new(Mutex::new(Ledger {
-            buffers: HashMap::new(),
-            own: 0,
-            reservation: held,
-        }));
+        let ledger = Arc::new(Mutex::new(Ledger::new(held)));
         // Each partition runs in a task of its own, which ends with the stream.
         let mut rows = RecordBatchReceiverStreamBuilder::new(self.input.schema(), 1);
         for partition in 0..self.input.properties().partitioning.partition_count() {
@@ -285,6 +281,14 @@ fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
 }
 
 impl Ledger {
+    fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            buffers: HashMap::new(),
+            own: 0,
+            reservation,
+        }
+    }
+
     /// A panic elsewhere leaves only the numbers behind.
     fn of(ledger: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
         ledger.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1026,7 +1030,7 @@ impl GatherStream {
                         + held.labels().num_columns() * std::mem::size_of::<u128>()
                         + std::mem::size_of::<u64>();
                     self.copy.try_grow(bytes)?;
-                    let labels = held_labels(&self.held, &self.schema, &[first])?;
+                    let labels = held_labels(&self.held, &self.schema, &[first], &self.copy)?;
                     let mut columns = slice.columns().to_vec();
                     columns[0] = Arc::new(labels);
                     columns.push(Arc::new(UInt64Array::from(vec![u64::from(open.id)])));
@@ -1131,7 +1135,7 @@ impl GatherStream {
         };
         self.copy.try_grow(chunk.bytes(labels.len()))?;
         let labels: Vec<_> = chunk.rows.iter().map(|(labels, _)| *labels).collect();
-        let labels = held_labels(&self.held, &self.schema, &labels)?;
+        let labels = held_labels(&self.held, &self.schema, &labels, &self.copy)?;
         let mut columns: Vec<ArrayRef> = vec![Arc::new(labels), self.copy_floats(chunk)?];
         if self.schema.fields().len() > 3 {
             columns.push(self.copy_histograms(chunk)?);
@@ -1221,8 +1225,15 @@ impl Sources {
     }
 }
 
-/// The labels of `rows`.
-fn held_labels(held: &Held, schema: &Schema, rows: &[Row]) -> Result<StructArray> {
+/// The labels of `rows`. `copy` is charged for what [`interleave`] needs besides
+/// the views: each batch can have buffers of its own, of which the answer has the
+/// handles.
+fn held_labels(
+    held: &Held,
+    schema: &Schema,
+    rows: &[Row],
+    copy: &MemoryReservation,
+) -> Result<StructArray> {
     let DataType::Struct(fields) = schema.field(0).data_type() else {
         return internal_err!("the labels are not a struct");
     };
@@ -1234,6 +1245,21 @@ fn held_labels(held: &Held, schema: &Schema, rows: &[Row]) -> Result<StructArray
         .iter()
         .map(|(batch, row)| (sources.of(*batch), *row as usize))
         .collect();
+    let (mut handles, mut most) = (0, 0);
+    for column in 0..fields.len() {
+        let batches = sources.batches.iter();
+        let labels = batches.map(|batch| held.get(*batch).labels().column(column));
+        let buffers = labels.map(|labels| labels.as_string_view().data_buffers().len());
+        let buffers = buffers.sum::<usize>();
+        handles += buffers;
+        most = buffers.max(most);
+    }
+    // A column is made at a time, from a list of the handles that grows, a map of
+    // them by address, and their new places.
+    let handle = std::mem::size_of::<Buffer>();
+    let entry = std::mem::size_of::<((*const u8, usize), u32)>();
+    let scratch = most * (2 * handle + 2 * entry + std::mem::size_of::<u32>());
+    copy.try_grow(handles * handle + scratch)?;
     let columns = (0..fields.len()).map(|column| {
         let values: Vec<&dyn Array> = sources
             .batches
@@ -1246,10 +1272,23 @@ fn held_labels(held: &Held, schema: &Schema, rows: &[Row]) -> Result<StructArray
     Ok(StructArray::try_new(fields.clone(), columns, None)?)
 }
 
-impl Stream for GatherStream {
-    type Item = Result<RecordBatch>;
+impl GatherStream {
+    /// Let go of everything, and have nothing more to give out.
+    fn fail(&mut self) {
+        self.rows = None;
+        self.open = None;
+        self.series = Table::default();
+        self.lent = Vec::new();
+        self.held.batches = Vec::new();
+        self.table.free();
+        self.copy.free();
+        // The tasks that read the input can charge the old one until they are gone,
+        // and it goes with the last of them.
+        let reservation = self.table.new_empty();
+        self.held.ledger = Arc::new(Mutex::new(Ledger::new(reservation)));
+    }
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>> {
         // Only a reader that asks again without a pause gets here twice.
         self.work = 0;
         if std::mem::take(&mut self.pause) {
@@ -1279,6 +1318,18 @@ impl Stream for GatherStream {
     }
 }
 
+impl Stream for GatherStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = self.poll(cx);
+        if let Poll::Ready(Some(Err(_))) = polled {
+            self.fail();
+        }
+        polled
+    }
+}
+
 impl RecordBatchStream for GatherStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
@@ -1291,7 +1342,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     use datafusion::arrow::array::{ByteView, PrimitiveArray, StringViewArray, UInt32Array};
-    use datafusion::arrow::buffer::Buffer;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -1991,6 +2041,41 @@ mod tests {
         assert!(failed > 4 && dropped > 4, "{failed} {dropped}");
     }
 
+    /// Whoever keeps the stream after an error keeps no memory with it, and gets
+    /// nothing more from it.
+    #[tokio::test]
+    async fn an_error_is_the_end() {
+        let long = |from: i64| (0..50_000).map(|t| from + 2 * t).collect::<Vec<_>>();
+        let twice = [(A, long(0), vec![]), (A, long(0), vec![])];
+        let apart = [(A, long(0), vec![]), (B, long(0), vec![])];
+        let one = |row: &Given| batch(std::slice::from_ref(row), false);
+        let size = one(&apart[0]).get_array_memory_size();
+        for (rows, limit) in [(&twice, usize::MAX), (&apart, size * 3 / 2)] {
+            // Each input has more to come when the error is there.
+            let inputs = rows.iter().map(|row| vec![one(row); 3]);
+            let inputs: Vec<_> = inputs.collect();
+            let inputs = if limit == usize::MAX {
+                rows.iter().map(|row| vec![one(row)]).collect()
+            } else {
+                inputs
+            };
+            let Run { mut stream, pool } = run(&inputs, 8192, limit);
+            let error = loop {
+                if let Err(e) = stream.next().await.expect("an error is to come") {
+                    break e;
+                }
+            };
+            for _ in 0..10_000 {
+                if pool.reserved() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(pool.reserved(), 0, "{error}");
+            assert!(stream.next().await.is_none(), "{error}");
+            assert_eq!(pool.reserved(), 0, "{error}");
+        }
+    }
+
     /// Batches of one row take less than what is kept of each.
     #[test]
     fn what_is_kept_of_each_batch_is_charged() {
@@ -2066,8 +2151,22 @@ mod tests {
             let labels = StructArray::try_new(fields.clone(), labels, None).unwrap();
             RecordBatch::try_new(plain.schema(), vec![Arc::new(labels), samples]).unwrap()
         };
+        // Each batch has buffers of its own for its labels, which are not short.
+        let buffers = |i: i64| {
+            let batch = rows_of(&[vec![0]], LABELS).remove(0);
+            let label = format!("a label that is not in the view, {i}");
+            let column = |_| Arc::new(StringViewArray::from_iter_values([&label])) as ArrayRef;
+            let DataType::Struct(fields) = batch.column(0).data_type() else {
+                unreachable!()
+            };
+            let columns = (0..LABELS).map(column).collect();
+            let labels = StructArray::try_new(fields.clone(), columns, None).unwrap();
+            let columns = vec![Arc::new(labels) as ArrayRef, batch.column(1).clone()];
+            RecordBatch::try_new(batch.schema(), columns).unwrap()
+        };
         let cases = [
             ("labels", vec![wide(0), wide(1)]),
+            ("buffers", (0..200).map(buffers).collect()),
             ("histograms", vec![batch(&histograms, true)]),
             ("ids", vec![many(100_000)]),
         ];
