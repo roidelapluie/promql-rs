@@ -501,18 +501,28 @@ pub fn matrix_selector_from_expr<'l, 'i: 'l>(
 /// Variant of [`subquery`] for the upstream-shaped grammar. Both the
 /// range and the optional step are Exprs built by the duration
 /// chain; each is currently expected to be a numeric literal.
+///
+/// Neither may be zero or less, upstream's `positive_duration_expr`: a step
+/// of zero in the AST stands for a step that is not there.
 pub fn subquery_from_exprs<'l, 'i: 'l>(
     _lexer: &'l L<'l, 'i>,
+    p: &ParserCtx,
     span: Span,
     inner: Result<Expr, ()>,
     range: Result<Expr, ()>,
     step: Option<Result<Expr, ()>>,
 ) -> Result<Expr, ()> {
-    let range_secs = duration_from_expr(&range?)?;
-    let step_secs = match step {
-        Some(r) => duration_from_expr(&r?)?,
-        None => 0.0,
+    let positive = |duration: Result<Expr, ()>| {
+        let duration = duration?;
+        let secs = duration_from_expr(&duration)?;
+        if secs <= 0.0 {
+            p.add_parse_err(duration.position_range(), "duration must be greater than 0");
+            return Err(());
+        }
+        Ok(secs)
     };
+    let range_secs = positive(range)?;
+    let step_secs = step.map_or(Ok(0.0), positive)?;
     Ok(Expr::Subquery(SubqueryExpr {
         expr: Box::new(inner?),
         range_secs,

@@ -60,6 +60,19 @@ fn hint_to_u8(hint: CounterResetHint) -> u8 {
     }
 }
 
+/// The stored `hint`, unless it says whether the counter was reset: then that
+/// is unknown.
+pub(crate) fn without_resets(hint: u8) -> u8 {
+    let resets = [
+        CounterResetHint::CounterReset,
+        CounterResetHint::NotCounterReset,
+    ];
+    match resets.map(hint_to_u8).contains(&hint) {
+        true => hint_to_u8(CounterResetHint::UnknownCounterReset),
+        false => hint,
+    }
+}
+
 fn hint_from_u8(hint: u8) -> Result<CounterResetHint, SeriesError> {
     Ok(match hint {
         0 => CounterResetHint::UnknownCounterReset,
@@ -388,10 +401,15 @@ impl<'a> HistogramsReader<'a> {
                 histograms_type()
             )));
         }
+        Ok(Self::of_checked(column))
+    }
+
+    /// Over a column that [`Self::try_new`] has taken before.
+    pub(crate) fn of_checked(column: &'a ArrayRef) -> Self {
         let lists = column.as_list::<i32>();
         let samples = lists.values().as_struct();
         let histograms = samples.column(1).as_struct();
-        Ok(Self {
+        Self {
             offsets: lists.value_offsets(),
             ts: samples
                 .column(0)
@@ -400,7 +418,7 @@ impl<'a> HistogramsReader<'a> {
             histograms,
             counts: histograms.column(4).as_primitive::<Float64Type>().values(),
             sums: histograms.column(5).as_primitive::<Float64Type>().values(),
-        })
+        }
     }
 
     /// Where the samples of `row` are in the column.
@@ -419,6 +437,24 @@ impl<'a> HistogramsReader<'a> {
     /// Sums, which also hold the stale marker.
     pub(crate) fn sums(&self) -> &'a [f64] {
         self.sums
+    }
+
+    /// What the samples in `range` hold.
+    pub(crate) fn entries_in(&self, range: std::ops::Range<usize>) -> Entries {
+        let len = |lists: &ArrayRef| {
+            let offsets = lists.as_list::<i32>().value_offsets();
+            (offsets[range.end] - offsets[range.start]) as usize
+        };
+        let sides = [6, 7].map(|field| self.histograms.column(field).as_struct());
+        let [positive, negative] = sides;
+        Entries {
+            samples: range.len(),
+            positive_spans: len(positive.column(0)),
+            negative_spans: len(negative.column(0)),
+            positive_buckets: len(positive.column(1)),
+            negative_buckets: len(negative.column(1)),
+            custom_values: len(self.histograms.column(8)),
+        }
     }
 
     /// What the whole column holds.
@@ -543,6 +579,10 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
+    pub(crate) fn samples(&self) -> usize {
+        self.samples
+    }
+
     pub(crate) fn add(&mut self, h: &FloatHistogram) {
         self.samples += 1;
         self.positive_spans += h.positive_spans.len();
@@ -575,6 +615,14 @@ impl Entries {
         ]
         .iter()
         .all(|n| *n <= i32::MAX as usize)
+    }
+
+    /// Bytes `interleave` takes besides its answer: it goes over the samples,
+    /// and over the spans of one sign at a time, by an index of two `usize`.
+    /// The other lists it copies as slices.
+    pub(crate) fn index_bytes(&self) -> usize {
+        (self.samples + self.positive_spans.max(self.negative_spans))
+            * std::mem::size_of::<(usize, usize)>()
     }
 
     /// Bytes of data, without what a growing buffer reserves.

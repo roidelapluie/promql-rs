@@ -142,6 +142,20 @@ fn aggregate_without() {
     }
 }
 
+/// Upstream's `positive_duration_expr`. The AST has no other way to tell a step
+/// of zero from no step.
+#[test]
+fn a_subquery_range_or_step_of_zero_is_refused() {
+    for query in ["foo[0s:1m]", "foo[5m:0s]", "foo[5m:0]", "foo[0s:]"] {
+        let err = promql_parser::parse_expr(query).unwrap_err().to_string();
+        assert!(err.contains("duration must be greater than 0"), "{err}");
+    }
+    match must_parse("foo[5m:]") {
+        Expr::Subquery(sq) => assert_eq!((sq.range_secs, sq.step_secs), (300.0, 0.0)),
+        other => panic!("expected Subquery, got {other:?}"),
+    }
+}
+
 #[test]
 fn offset_modifier() {
     match must_parse(r#"foo offset 5m"#) {

@@ -11,7 +11,7 @@
 //! this is cooperative numerical progress, not wall-clock preemption.
 //! Owned labels and finalized samples coexist
 //! with their destination at reservation checkpoints. Native Arrow estimates
-//! charge the pending raw batch and canonical output independently; these
+//! charge the pending raw batch (unless [`gather`] does) and canonical output independently; these
 //! estimates are not RSS or bounds on opaque allocation owners.
 //!
 //! Over a source that carries `histograms`, a row's two sample lists are
@@ -62,6 +62,7 @@ use futures::{Stream, StreamExt};
 use super::{evaluated_columns, state};
 use crate::buffer::{EvalContext, HistogramUse, Kernel, PushCursor, WorkBudget};
 use crate::error::{EngineError, SeriesError};
+use crate::gather;
 use crate::histogram::{Entries, HistogramsBuilder, HistogramsReader, Payload, HISTOGRAMS};
 use crate::params::Params;
 use crate::range::{Fold, RangeOp, Window};
@@ -301,6 +302,7 @@ impl ExecutionPlan for SeriesEvalExec {
         };
         Ok(Box::pin(cooperative(SeriesStream {
             input: Some(input),
+            input_accounted: gather::accounts_for(&self.input),
             histograms: schema
                 .index_of(HISTOGRAMS)
                 .ok()
@@ -839,7 +841,12 @@ fn samples_with_declared_fields(samples: ListArray, item: &FieldRef) -> Result<L
     )?)
 }
 
+/// Fields are dropped from the first to the last: what was read goes before the
+/// input, which can hold its reservation, and all goes before `reservation`.
 struct SeriesStream {
+    // The complete arrays remain charged until the last raw row is consumed,
+    // even while a finished output prefix waits for downstream demand.
+    pending: Option<(RecordBatch, usize)>,
     input: Option<SendableRecordBatchStream>,
     /// What the kernel does with `histograms`, where the input carries it.
     histograms: Option<HistogramUse>,
@@ -853,11 +860,10 @@ struct SeriesStream {
     grid: Params,
     kernel: Kernel,
     batch_size: usize,
-    // The complete arrays remain charged until the last raw row is consumed,
-    // even while a finished output prefix waits for downstream demand.
-    pending: Option<(RecordBatch, usize)>,
     push_cursor: PushCursor,
     input_bytes: usize,
+    // The input has its batch reserved until it is polled again.
+    input_accounted: bool,
     block: Option<CurrentBlock>,
     current: Option<CurrentSeries>,
     output: Option<Output>,
@@ -893,8 +899,9 @@ impl SeriesStream {
         Ok(())
     }
     fn release(&mut self) {
-        self.input = None;
+        // In this order: the input can hold the reservation of what is pending.
         self.pending = None;
+        self.input = None;
         self.merged = None;
         self.payloads = Payloads::default();
         self.push_cursor = PushCursor::default();
@@ -1376,7 +1383,10 @@ impl SeriesStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                 Poll::Ready(Some(Ok(batch))) => {
-                    self.input_bytes = batch.get_array_memory_size();
+                    self.input_bytes = match self.input_accounted {
+                        true => gather::bytes_made_above(&batch),
+                        false => batch.get_array_memory_size(),
+                    };
                     self.pending = Some((batch, 0));
                     if let Err(e) = self.charge(0) {
                         return Poll::Ready(Some(Err(e)));

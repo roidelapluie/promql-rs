@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -39,7 +40,7 @@ use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
 use crate::{
     absent, aggregate, aggregate_histogram, binary, elementwise, histogram_fn, labels,
-    merge_series, sort, to_scalar,
+    merge_series, sort, subquery, to_scalar,
 };
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
@@ -49,7 +50,7 @@ use crate::{
 /// option goes here with its upstream default, so `Engine::new` keeps
 /// behaving as it did and a caller opts in by name:
 /// `EngineOptions::new().with_parser_options(ParserOptions::all())`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[must_use]
 pub struct EngineOptions {
     /// What the engine's parser accepts. Every query path parses with
@@ -63,6 +64,23 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
+    /// The step of a subquery that names none, `x[1h:]`: upstream's
+    /// `NoStepSubqueryIntervalFn`. Prometheus answers with the global
+    /// `evaluation_interval` of its configuration, so a caller that has one
+    /// must set it here to get the same results. 1m by default, as that is.
+    /// Below 1ms, such a query is refused.
+    pub no_step_subquery_interval: Duration,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            parser: ParserOptions::default(),
+            execution: ExecutionOptions::default(),
+            delayed_name_removal: false,
+            no_step_subquery_interval: Duration::from_secs(60),
+        }
+    }
 }
 
 impl EngineOptions {
@@ -82,6 +100,11 @@ impl EngineOptions {
 
     pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
         self.delayed_name_removal = delayed_name_removal;
+        self
+    }
+
+    pub fn with_no_step_subquery_interval(mut self, interval: Duration) -> Self {
+        self.no_step_subquery_interval = interval;
         self
     }
 }
@@ -266,6 +289,8 @@ impl Engine {
         ctx.register_udf(binary::unnested_udf());
         ctx.register_udf(sort::Natural::udf());
         ctx.register_udf(sort::Set::udf());
+        ctx.register_udf(subquery::forget_resets_udf());
+        ctx.register_udf(subquery::between_udf());
         Self {
             ctx,
             rt: None,
@@ -315,14 +340,7 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<LogicalPlan, EngineError> {
-        crate::plan::plan(
-            &self.ctx.state(),
-            source,
-            expr,
-            range,
-            self.options.delayed_name_removal,
-        )
-        .await
+        crate::plan::plan(&self.ctx.state(), source, expr, range, &self.options).await
     }
 
     /// Plan an instant query without running it, for inspection. Like
@@ -345,14 +363,7 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<LogicalPlan, EngineError> {
-        crate::plan::plan_instant(
-            &self.ctx.state(),
-            source,
-            expr,
-            at_ms,
-            self.options.delayed_name_removal,
-        )
-        .await
+        crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms, &self.options).await
     }
 
     /// Parse a query with this engine's parser options, as every method
@@ -481,14 +492,8 @@ impl Engine {
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }
-        let plan = crate::plan::plan_instant(
-            &self.ctx.state(),
-            source,
-            expr,
-            at_ms,
-            self.options.delayed_name_removal,
-        )
-        .await?;
+        let plan = crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms, &self.options)
+            .await?;
         let prepared = self.prepare_plan(plan).await?;
         let batches = self.execute_async(&prepared).await?;
         match value_type(expr) {

@@ -189,8 +189,8 @@ matrix_selector -> Result<Expr, ()>:
   ;
 
 subquery_expr -> Result<Expr, ()>:
-    expr 'LBRACKET' positive_duration_expr 'COLON' positive_duration_expr 'RBRACKET' { actions::subquery_from_exprs($lexer, $span, $1, $3, Some($5)) }
-  | expr 'LBRACKET' positive_duration_expr 'COLON' 'RBRACKET' { actions::subquery_from_exprs($lexer, $span, $1, $3, None) }
+    expr 'LBRACKET' positive_duration_expr 'COLON' positive_duration_expr 'RBRACKET' { actions::subquery_from_exprs($lexer, p, $span, $1, $3, Some($5)) }
+  | expr 'LBRACKET' positive_duration_expr 'COLON' 'RBRACKET' { actions::subquery_from_exprs($lexer, p, $span, $1, $3, None) }
   ;
 
 unary_expr -> Result<Expr, ()>:

@@ -956,7 +956,7 @@ pub fn clip(batch: &RecordBatch, start_ms: i64, end_ms: i64) -> Result<RecordBat
 
 /// [`clip`] for one column of timestamped lists; `None` if every entry is
 /// inside the range.
-fn clip_lists(
+pub(crate) fn clip_lists(
     samples: &ListArray,
     start_ms: i64,
     end_ms: i64,

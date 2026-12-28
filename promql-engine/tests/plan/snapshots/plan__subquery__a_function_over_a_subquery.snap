@@ -1,0 +1,13 @@
+---
+source: promql-engine/tests/plan/subquery.rs
+expression: "max_over_time(rate(http_requests_total[5m])[10m:1m] offset 45s)"
+---
+Projection: labels{pod}
+  SeriesEval: max_over_time(samples[10m] offset 45s, 600000..1200000 step 30s) per series per block
+    Projection: labels, samples, TimestampMillisecond(-9223372036854775808, None) AS block_start, TimestampMillisecond(9223372036854775807, None) AS block_end, series_id
+      Gather
+        Projection: labels{__name__, pod} AS labels, samples
+          SubqueryAlias: subquery_0
+            Projection: labels{__name__, pod}
+              SeriesEval: rate(samples[5m], 0..1155000 step 1m) per series per block
+                TableScan: http_requests_total

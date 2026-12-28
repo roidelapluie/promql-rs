@@ -21,6 +21,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 
 use crate::buffer::Kernel;
+use crate::gather::{Gather, GatherExec};
 use crate::histogram::HISTOGRAMS;
 use crate::params::Params;
 use crate::series::{BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
@@ -165,6 +166,12 @@ impl ExtensionPlanner for SeriesEvalPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if node.as_any().is::<Gather>() {
+            let [input] = physical_inputs else {
+                return internal_err!("Gather requires one physical input");
+            };
+            return Ok(Some(Arc::new(GatherExec::try_new(Arc::clone(input))?)));
+        }
         let Some(eval) = node.as_any().downcast_ref::<SeriesEval>() else {
             return Ok(None);
         };

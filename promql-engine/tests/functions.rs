@@ -419,15 +419,15 @@ fn absent_carries_the_labels_the_selector_asked_for() {
     );
 }
 
-/// A subquery under `absent_over_time` is the gap it is everywhere
-/// else, named as such rather than answered with the wrong labels.
+/// `createLabelsForAbsentFunction` reads no label off a subquery, whatever
+/// its selectors match on.
 #[test]
-fn absent_over_time_of_a_subquery_is_still_unsupported() {
-    let err = error("absent_over_time(rate(temperature[1m])[5m:30s])");
-    assert!(
-        matches!(&err, EngineError::Unsupported(f) if f == "a subquery"),
-        "{err}"
+fn absent_over_time_of_a_subquery_has_no_labels() {
+    assert_eq!(
+        vector(r#"absent_over_time(rate(nothing{city="oslo"}[1m])[5m:30s])"#),
+        vec![(vec![], 1.0)]
     );
+    assert!(vector("absent_over_time(temperature[5m:30s])").is_empty());
 }
 
 /// Upstream's `UnaryExpr` arm: `-` negates each sample and drops the

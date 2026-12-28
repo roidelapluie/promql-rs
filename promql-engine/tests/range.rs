@@ -159,22 +159,11 @@ fn aggregations_compose_over_range_functions() {
 #[test]
 fn what_is_still_unsupported_is_named() {
     let engine = Engine::blocking().unwrap();
-    for (q, range, what) in [
-        (
-            "rate(http_requests_total[5m:1m])",
-            RangeQuery::new(0, 0, 30_000),
-            "a subquery",
-        ),
-        (
-            "quantile_over_time(time(), http_requests_total[5m])",
-            RangeQuery::new(0, 30_000, 30_000),
-            "the quantile_over_time function with a scalar argument that changes between steps",
-        ),
-    ] {
-        match engine.range_query(source().as_ref(), q, &range) {
-            Err(EngineError::Unsupported(f)) => assert_eq!(f, what, "{q}"),
-            other => panic!("{q}: {other:?}"),
-        }
+    let q = "quantile_over_time(time(), http_requests_total[5m])";
+    let what = "the quantile_over_time function with a scalar argument that changes between steps";
+    match engine.range_query(source().as_ref(), q, &RangeQuery::new(0, 30_000, 30_000)) {
+        Err(EngineError::Unsupported(f)) => assert_eq!(f, what),
+        other => panic!("{q}: {other:?}"),
     }
 }
 

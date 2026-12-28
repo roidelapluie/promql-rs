@@ -908,12 +908,12 @@ action = "actions::matrix_selector_from_expr($lexer, $span, $1, $3)"
 [[actions]]
 rule = "subquery_expr"
 alt = "expr LEFT_BRACKET positive_duration_expr COLON RIGHT_BRACKET"
-action = "actions::subquery_from_exprs($lexer, $span, $1, $3, None)"
+action = "actions::subquery_from_exprs($lexer, p, $span, $1, $3, None)"
 
 [[actions]]
 rule = "subquery_expr"
 alt = "expr LEFT_BRACKET positive_duration_expr COLON duration_expr RIGHT_BRACKET"
-action = "actions::subquery_from_exprs($lexer, $span, $1, $3, Some($5))"
+action = "actions::subquery_from_exprs($lexer, p, $span, $1, $3, Some($5))"
 
 # Offset takes an offset_duration_expr in upstream.
 [[actions]]
@@ -940,7 +940,7 @@ action = "actions::signed_duration($1, $2)"
 [[actions]]
 rule = "subquery_expr"
 alt = "expr LEFT_BRACKET positive_duration_expr COLON positive_duration_expr RIGHT_BRACKET"
-action = "actions::subquery_from_exprs($lexer, $span, $1, $3, Some($5))"
+action = "actions::subquery_from_exprs($lexer, p, $span, $1, $3, Some($5))"
 
 # string_identifier-style label matcher.
 [[actions]]

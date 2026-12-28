@@ -174,3 +174,9 @@ name = "and"
 expr = "http_requests_total and on(job) sum by (job) (http_requests_total)"
 kernel = ['promql_binary(', 'Utf8("and"), Utf8("on(job)")']
 covers = "unless"
+
+[[query]]
+name = "subquery"
+expr = "max_over_time(rate(http_requests_total[5m])[30m:5m])"
+kernel = ['SeriesEval: max_over_time(samples[30m], ', 'Gather', 'SeriesEval: rate(samples[5m], ']
+covers = "the other range functions over a subquery"

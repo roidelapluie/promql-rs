@@ -198,8 +198,26 @@ missed there. Here the buckets are always read, so the answer is the count or
 the sum of the histogram that the range function returns on its own. This is
 deliberate.
 
-`offset` and `@` move window ends, which determine the answering block. Under
-`@`, every step shares one pinned sample window, so one block answers the
+`offset` and `@` move window ends, which determine the answering block. An offset
+is in whole milliseconds. Under `@`, upstream drops the rest only after it has
+made it an offset from the start of the grid, so `x @ 0.001 offset 0.0005` reads
+at 0 in a query that starts at 0 and at 1ms in one that starts at 5ms.
+
+Two more rules of upstream show only in corner cases, and are ported:
+
+- In a subquery whose grid starts at the same time as the grid around it, an `@`
+  inside is moved by the offset of the subquery too. `(x @ 420)[5m:1m] offset -4m`
+  reads `x` at 3m in a query at 0, and at 7m where the grid starts elsewhere.
+- The storage is asked for the range of the offset as written
+  (`Planner::stored_range`), which can be less than the evaluation reads after
+  either rule. The rest is cut out with `promql_between`, which is in the plan
+  only then.
+
+Not ported: `rate`, `increase` and `delta` extrapolate to a window start that
+upstream takes from the range and the offset added up before it drops the part of
+a millisecond. With `x[2ms] offset -0.0015` that window is 1ms shorter there.
+
+Under `@`, every step shares one pinned sample window, so one block answers the
 whole grid and samples outside that window are not copied. Ordinary range
 kernels (`rate`, `*_over_time`, …) reduce that window once and repeat the
 value (including an absent result) under the step budget. `predict_linear`
@@ -215,6 +233,69 @@ timestamp before range evaluation filters it. The next block starts afresh
 because reach-back repeats samples intentionally. Prometheus's block merge
 instead unions samples and drops only duplicates (`storage/merge.go:653-656`);
 they agree on duplicates, not interleaved nonduplicate timestamps.
+
+## Subqueries
+
+`f(expr[range:step])` is planned as `expr` over a grid of its own, gathered into
+series, and read by the same `SeriesEval` and kernels as raw samples are. It
+ports `runSubquery` and `evalSubquery` of Prometheus's `promql/engine.go`.
+
+- **Grid** (`subquery::evaluation_times`). It starts at the first multiple of
+  the step strictly after the start of the first window, and ends at the end of
+  the last one. Steps that fall between two windows run too, as upstream. The
+  grid replaces the query's while `expr` is planned, so selectors ask the store
+  for what those steps read, and a nested subquery starts from it. `start()` and
+  `end()` stay the query's.
+- **Default step.** `x[1h:]` takes `EngineOptions::no_step_subquery_interval`,
+  1m unless set. Prometheus uses its global `evaluation_interval` there.
+- **Gathering** (`gather.rs`). `expr` answers a row per identity *per block*,
+  and its blocks hold steps, not the samples a window needs from before them. So
+  an operator of its own holds all rows, and then hands them out by label set
+  and time, under one `series_id`. `SeriesEval` reads a series over any number
+  of rows, so none is built that holds a whole series. Two samples of one label
+  set at one time are an error, as upstream. Under delayed name removal, the
+  labels still hold the name here, and a series takes the mark of its earliest
+  step, as upstream's `rangeEval` does.
+- **As raw rows.** `promql_forget_resets` sets the counter reset hints of
+  histograms to unknown, except for gauges, because the steps skip and repeat
+  samples.
+
+A bare subquery, which only an instant query takes, is the gathered rows as they
+are.
+
+The whole answer of `expr` is held at once, as upstream holds it: **O(series ×
+steps of the subquery)**. It is held once: a row of 4096 samples or more goes on
+as a slice of the batch it came in, and shorter rows, and rows whose times
+overlap, are copied about 64Ki samples at a time. The memory pool is charged for
+a batch before it is taken in, and for a copy before it is made. A batch is given
+back once its last row is out and the evaluator above asks for more; until then
+the evaluator does not charge for what it reads. This includes the batches a copy
+was made from, because its labels still point into theirs. What is kept for each
+batch and buffer is charged too. Memory is freed before its charge is given back,
+also when the query fails or is cancelled. **It does not write to disk**: a
+pool with no room fails the query. What is taken before it is reserved is one
+output batch of the evaluator in each of its partitions, at most 1M samples or 64
+MiB of histograms unless one series has more, and the index of the series for one
+batch of rows.
+
+One poll takes in one batch or hands one out, and then yields, so a query that is
+cancelled stops there. The work of a poll follows the samples it copies; that of
+taking a batch in follows its rows (the session's batch size, 8192 unless set).
+The rows of one series are put in order a bounded number at a time too, however
+many the source cut it into. The index of the series, and the list of the rows of
+one series, are copied when they double. That takes about 10 ms at a million
+series, and about 20 ms at five million rows of one series.
+
+The rows are gathered in one partition, so the function over the subquery runs on
+one thread; `expr` keeps its partitions.
+
+A grid is refused past the number of steps a query may have
+(`aggregate::MAX_STEPS`). There is no limit on samples like upstream's
+`--query.max-samples`; `ExecutionOptions::with_runtime_env` limits the memory.
+
+Not supported: a range, step or offset given as a duration expression.
+`anchored` and `smoothed` do not apply to a subquery, upstream included; they
+work on the selectors inside.
 
 ## Memory and output ownership
 

@@ -42,6 +42,7 @@ pub(crate) mod error;
 pub(crate) mod explain;
 mod extended;
 pub(crate) mod function;
+mod gather;
 pub mod histogram;
 pub(crate) mod histogram_fn;
 pub(crate) mod labels;
@@ -64,6 +65,9 @@ mod series_eval;
 pub(crate) mod sort;
 pub mod source;
 pub(crate) mod step_param;
+mod subquery;
+#[cfg(test)]
+mod test_alloc;
 pub(crate) mod to_scalar;
 pub mod value_type;
 

@@ -256,6 +256,7 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
     };
     SeriesStream {
         input: Some(input),
+        input_accounted: false,
         histograms: input_schema
             .index_of(HISTOGRAMS)
             .ok()

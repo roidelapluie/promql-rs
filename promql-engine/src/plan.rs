@@ -44,7 +44,7 @@ use datafusion::functions::string::expr_fn::concat_ws;
 use datafusion::functions_aggregate::expr_fn::array_agg;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
-    AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, UnaryExpr,
+    AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, SubqueryExpr, UnaryExpr,
     VectorMatchCardinality, VectorSelector,
 };
 use promql_parser::token::ItemType;
@@ -58,7 +58,9 @@ use crate::binary;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
+use crate::engine::EngineOptions;
 use crate::error::EngineError;
+use crate::gather::Gather;
 use crate::histogram::HISTOGRAMS;
 use crate::histogram_fn;
 use crate::labels;
@@ -69,11 +71,12 @@ use crate::params::{step_count, Params, Reach};
 use crate::range::{Boundary, Func, RangeOp};
 use crate::relabel;
 use crate::selector;
-use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES};
+use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
 use crate::series_eval::SeriesEval;
 use crate::sort;
 use crate::source::{Grouping, SelectHints, SelectorTable, SeriesSource};
 use crate::step_param::StepParam;
+use crate::subquery;
 use crate::to_scalar;
 use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
@@ -178,7 +181,7 @@ pub async fn plan(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
-    delayed_name_removal: bool,
+    options: &EngineOptions,
 ) -> Result<LogicalPlan, EngineError> {
     // Every query comes through here, so this covers a `RangeQuery` built
     // as a struct literal as well as through `new`.
@@ -195,7 +198,7 @@ pub async fn plan(
             typ.as_str()
         )));
     }
-    plan_grid(state, source, expr, query, delayed_name_removal).await
+    plan_grid(state, source, expr, query, options).await
 }
 
 /// Plan `expr` as `execEvalStmt` runs an instant query: a range of one
@@ -206,24 +209,18 @@ pub async fn plan_instant(
     source: &dyn SeriesSource,
     expr: &Expr,
     at_ms: i64,
-    delayed_name_removal: bool,
+    options: &EngineOptions,
 ) -> Result<LogicalPlan, EngineError> {
     // The step is nominal: `Grid::new` wants it positive, and with equal
     // bounds nothing reads it but the hint the store hears.
     let query = &validate(&RangeQuery::new(at_ms, at_ms, 1))?;
     check_expr(expr)?;
-    plan_grid(state, source, expr, query, delayed_name_removal).await
+    plan_grid(state, source, expr, query, options).await
 }
 
-async fn plan_grid(
-    state: &dyn Session,
-    source: &dyn SeriesSource,
-    expr: &Expr,
-    query: &RangeQuery,
-    delayed_name_removal: bool,
-) -> Result<LogicalPlan, EngineError> {
-    // `aggregate::Grid` checks the same constant; this half exists so
-    // the user gets a query error naming the limit.
+/// `aggregate::Grid` checks the same constant; this half exists so the user
+/// gets a query error naming the limit.
+fn check_steps(query: &RangeQuery) -> Result<(), EngineError> {
     let steps = step_count(query.start_ms, query.end_ms, query.step_ms);
     if steps > aggregate::MAX_STEPS as i128 {
         return Err(EngineError::Query(format!(
@@ -234,18 +231,43 @@ async fn plan_grid(
             aggregate::MAX_STEPS
         )));
     }
+    Ok(())
+}
+
+async fn plan_grid(
+    state: &dyn Session,
+    source: &dyn SeriesSource,
+    expr: &Expr,
+    query: &RangeQuery,
+    options: &EngineOptions,
+) -> Result<LogicalPlan, EngineError> {
+    check_steps(query)?;
     let mut planner = Planner {
         state,
         source,
-        query,
+        query: *query,
+        bounds: *query,
+        around: Around::default(),
+        aligned: Around::default(),
         root: unwrap_arg(expr),
         selectors: 0,
         stages: 0,
-        delayed_name_removal,
+        delayed_name_removal: options.delayed_name_removal,
+        no_step_subquery_interval: options.no_step_subquery_interval,
     };
-    let planned = match range_selector(expr) {
-        Some(ms) => planner.matrix(ms).await?,
-        None => {
+    let planned = match unwrap_arg(expr) {
+        Expr::MatrixSelector(ms) => planner.matrix(ms).await?,
+        // `runSubquery` itself: the grid already starts and ends inside the
+        // one window there is.
+        Expr::Subquery(sq) => {
+            let (rows, _) = planner.subquery(sq).await?;
+            let columns = whole_grid(col(LABELS), col(SAMPLES));
+            let plan = LogicalPlanBuilder::from(rows.plan)
+                .project(with_histograms(columns, rows.histograms))?
+                .build()?;
+            Planned { plan, ..rows }
+        }
+        _ => {
             let above = Above {
                 reads: Some(Reads::result()),
                 ..Above::default()
@@ -282,7 +304,20 @@ fn check_expr(expr: &Expr) -> Result<(), EngineError> {
         }
         Expr::Call(c) => c.args.iter().try_for_each(check_expr),
         Expr::MatrixSelector(ms) => check_expr(&ms.vector_selector),
-        Expr::Subquery(s) => check_expr(&s.expr),
+        Expr::Subquery(s) => {
+            check_expr(&s.expr)?;
+            match value_type(&s.expr) {
+                ValueType::Vector => Ok(()),
+                // `%s` of upstream's `ValueType`, not its documented name.
+                other => Err(EngineError::Query(format!(
+                    "subquery is only allowed on instant vector, got {} instead",
+                    match other {
+                        ValueType::Matrix => "matrix",
+                        other => other.as_str(),
+                    }
+                ))),
+            }
+        }
         Expr::Paren(p) => check_expr(&p.expr),
         Expr::Unary(u) => check_expr(&u.expr),
         Expr::StepInvariant(e) => check_expr(e),
@@ -510,7 +545,15 @@ struct Planned {
 struct Planner<'a> {
     state: &'a dyn Session,
     source: &'a dyn SeriesSource,
-    query: &'a RangeQuery,
+    /// The grid being planned: the query's, or inside a subquery its own.
+    query: RangeQuery,
+    /// The query's own range, which `start()` and `end()` name at any depth.
+    bounds: RangeQuery,
+    /// The subqueries around what is planned.
+    around: Around,
+    /// Those of them whose grid starts where the one around it does, from the
+    /// last on that does not: see [`Planner::offset_ms`].
+    aligned: Around,
     /// The whole query, parentheses unwrapped.
     root: &'a Expr,
     /// Selectors seen so far; each becomes its own table `selector_N`.
@@ -520,6 +563,8 @@ struct Planner<'a> {
     stages: usize,
     /// [`crate::EngineOptions::delayed_name_removal`].
     delayed_name_removal: bool,
+    /// [`crate::EngineOptions::no_step_subquery_interval`].
+    no_step_subquery_interval: Duration,
 }
 
 /// An aggregation that answers with one series for each group.
@@ -547,7 +592,133 @@ struct Above<'a> {
     reads: Option<Reads>,
 }
 
+/// Upstream's `subqueryTimes`: the offsets and ranges of nested subqueries added
+/// up, in nanoseconds, from the last one with an `@` on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Around {
+    offset_ns: i128,
+    range_ns: i128,
+    at_ms: Option<i64>,
+}
+
+impl Around {
+    fn and(self, offset_ns: i64, range_ns: i64, at_ms: Option<i64>) -> Self {
+        let before = match at_ms {
+            Some(_) => Self {
+                at_ms,
+                ..Self::default()
+            },
+            None => self,
+        };
+        Self {
+            offset_ns: before.offset_ns + i128::from(offset_ns),
+            range_ns: before.range_ns + i128::from(range_ns),
+            ..before
+        }
+    }
+}
+
+const NS_PER_MS: i128 = 1_000_000;
+
 impl Planner<'_> {
+    /// The offset of a selector or a subquery.
+    ///
+    /// Under `@` upstream makes it one from the start of the grid
+    /// (`setOffsetForAtModifier`), and only then drops what is below the
+    /// millisecond. That goes toward zero, so whether it moves the window back or
+    /// forth depends on the side of the start it is on.
+    ///
+    /// The one it makes at first also takes off the offsets of the subqueries
+    /// around. `runSubquery` makes it anew for the grid of the subquery, but not
+    /// where that starts at the same time as the grid around it, so there the
+    /// offsets of these subqueries stay in the answer.
+    fn offset_ms(&self, secs: f64, at_ms: Option<i64>) -> Result<i64, EngineError> {
+        self.offset_within(self.aligned, secs, at_ms)
+    }
+
+    fn offset_within(
+        &self,
+        aligned: Around,
+        secs: f64,
+        at_ms: Option<i64>,
+    ) -> Result<i64, EngineError> {
+        let ns = i128::from(duration_ns("the offset", secs)?);
+        let since = |at: i64| i128::from(self.query.start_ms) - i128::from(at);
+        let ms = match at_ms {
+            None => ns / NS_PER_MS,
+            Some(at) => {
+                let around = aligned.offset_ns + aligned.at_ms.map_or(0, since) * NS_PER_MS;
+                (ns + since(at) * NS_PER_MS - around) / NS_PER_MS - since(at)
+            }
+        };
+        // Beyond every bound that is checked next.
+        Ok(i64::try_from(ms).unwrap_or(i64::MAX))
+    }
+
+    /// The first and the last sample upstream asks its storage for, which holds
+    /// back all others: `getTimeRangesForSelector`. Its offset is the one that
+    /// was written, whatever [`Planner::offset_ms`] makes of it.
+    /// `range_ns` is that of a range selector.
+    fn stored_range(
+        &self,
+        vs: &VectorSelector,
+        at_ms: Option<i64>,
+        range_ns: Option<i64>,
+    ) -> Result<(i64, i64), EngineError> {
+        let around = self.around;
+        let (mut start, mut end) = match (at_ms, around.at_ms) {
+            (Some(at), _) => (i128::from(at), i128::from(at)),
+            (None, at) => {
+                let start = i128::from(at.unwrap_or(self.bounds.start_ms));
+                let end = i128::from(at.unwrap_or(self.bounds.end_ms));
+                let offset = around.offset_ns / NS_PER_MS;
+                (start - offset - around.range_ns / NS_PER_MS, end - offset)
+            }
+        };
+        let lookback = i128::from(self.query.lookback_ms);
+        let range = range_ns.map(|ns| i128::from(ns) / NS_PER_MS);
+        start -= match range {
+            None => lookback,
+            Some(range) if vs.anchored || vs.smoothed => lookback + range,
+            Some(range) => range,
+        };
+        if vs.smoothed {
+            end += lookback;
+        }
+        let offset = duration_ns("the offset", vs.original_offset_secs)?;
+        let offset = i128::from(offset) / NS_PER_MS;
+        let clamp = |ms: i128| ms.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+        Ok((clamp(start + 1 - offset), clamp(end - offset)))
+    }
+
+    /// `rows` without the samples that upstream does not get from its storage. It
+    /// gets all that `params` reads but for a part of a millisecond, or in a grid
+    /// that starts with the one around it: see [`Planner::offset_ms`].
+    fn within_stored(
+        &self,
+        rows: LogicalPlanBuilder,
+        histograms: bool,
+        params: &Params,
+        (start, end): (i64, i64),
+    ) -> Result<LogicalPlanBuilder, EngineError> {
+        let (read_after, read_end) = params.select_range();
+        // The last step can be before the end of the grid.
+        let read_end = match params.at_ms {
+            Some(_) => read_end,
+            None => read_end - (params.end_ms - params.start_ms).rem_euclid(params.step_ms),
+        };
+        if start <= read_after.saturating_add(1) && read_end <= end {
+            return Ok(rows);
+        }
+        let mut columns = vec![col(LABELS)];
+        columns.push(subquery::between(SAMPLES, start, end));
+        columns.extend([BLOCK_START, BLOCK_END, SERIES_ID].map(col));
+        if histograms {
+            columns.push(subquery::between(HISTOGRAMS, start, end));
+        }
+        Ok(rows.project(columns)?)
+    }
+
     /// What a marking call may keep: `reads`, or nothing at all where
     /// removal is not delayed, so the call drops the metadata at once.
     fn reads(&self, reads: Option<Reads>) -> Option<Reads> {
@@ -605,7 +776,7 @@ impl Planner<'_> {
     ) -> Result<LogicalPlan, EngineError> {
         let mut timestamps = Vec::new();
         let mut values = Vec::new();
-        for ts in grid_of(self.query).steps() {
+        for ts in grid_of(&self.query).steps() {
             values.push(value(ts)?);
             timestamps.push(ts);
         }
@@ -788,18 +959,21 @@ impl Planner<'_> {
         } else {
             (Kernel::Selector(pick), Reach::NONE)
         };
+        let at_ms = resolve_at(vs.timestamp, vs.start_or_end, &self.bounds);
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
             step_ms: self.query.step_ms,
             window_ms: self.query.lookback_ms,
-            offset_ms: offset_ms(vs)?,
-            at_ms: resolve_at(vs, self.query),
+            offset_ms: self.offset_ms(vs.original_offset_secs, at_ms)?,
+            at_ms,
             reach,
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
         let (builder, label_names, histograms) = self.scan(vs, hints).await?;
+        let stored = self.stored_range(vs, at_ms, None)?;
+        let builder = self.within_stored(builder, histograms, &params, stored)?;
         let histograms = histograms && kernel.answers_histograms();
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
@@ -1761,7 +1935,7 @@ impl Planner<'_> {
     /// is rather than silently taken at its first value.
     fn constant(&self, expr: &Expr, what: &str) -> Result<f64, EngineError> {
         let mut folded: Option<f64> = None;
-        for ts in grid_of(self.query).steps() {
+        for ts in grid_of(&self.query).steps() {
             let v = scalar::fold(expr, ts)?;
             match folded {
                 Some(first) if first.to_bits() != v.to_bits() => {
@@ -1895,7 +2069,11 @@ impl Planner<'_> {
                         )))
                     }
                 },
-                Expr::Subquery(_) => return Err(EngineError::Unsupported("a subquery".into())),
+                Expr::Subquery(sq) => {
+                    let (rows, params) = self.subquery(sq).await?;
+                    let input = self.subquery_series(rows)?;
+                    return self.evaluate_range(input, op, params, above.reads);
+                }
                 other => {
                     return Err(EngineError::Unsupported(format!(
                         "the {name} function over {}",
@@ -1936,13 +2114,14 @@ impl Planner<'_> {
                 )))
             }
         };
+        let at_ms = resolve_at(vs.timestamp, vs.start_or_end, &self.bounds);
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
             step_ms: self.query.step_ms,
             window_ms: duration_ms("the range", ms.range_secs)?,
-            offset_ms: offset_ms(vs)?,
-            at_ms: resolve_at(vs, self.query),
+            offset_ms: self.offset_ms(vs.original_offset_secs, at_ms)?,
+            at_ms,
             reach: range_reach(boundary, self.query.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
@@ -1960,27 +2139,42 @@ impl Planner<'_> {
                 ..above
             },
         );
+        let (builder, label_names, histograms) = self.scan(vs, hints).await?;
+        let range_ns = duration_ns("the range", ms.range_secs)?;
+        let stored = self.stored_range(vs, at_ms, Some(range_ns))?;
+        let builder = self.within_stored(builder, histograms, &params, stored)?;
+        let input = Planned {
+            plan: builder.build()?,
+            label_names,
+            marked: false,
+            histograms,
+        };
+        self.evaluate_range(input, op, params, above.reads)
+    }
+
+    /// `op` over the windows of `input`, rows in the shape [`SeriesEval`]
+    /// takes.
+    fn evaluate_range(
+        &self,
+        input: Planned,
+        op: RangeOp,
+        params: Params,
+        reads: Option<Reads>,
+    ) -> Result<Planned, EngineError> {
         let kernel = Kernel::Range(op);
-        let (builder, input_names, histograms) = self.scan(vs, hints).await?;
-        let histograms = histograms && kernel.answers_histograms();
-        let drops_metric_name = op.drops_metric_name();
-        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
-        let builder = LogicalPlanBuilder::from(eval);
-        if !drops_metric_name {
-            return Ok(Planned {
-                histograms,
-                plan: builder
-                    .project(with_histograms(canonical(col(LABELS)), histograms))?
-                    .build()?,
-                label_names: input_names,
-                marked: false,
-            });
-        }
-        let (labels_expr, label_names, marked) =
-            drop_name::mark(&input_names, self.reads(above.reads));
-        let columns = canonical(labels_expr.alias(LABELS));
-        let plan = builder
-            .project(with_histograms(columns, histograms))?
+        let histograms = input.histograms && kernel.answers_histograms();
+        let eval = SeriesEval::try_new(input.plan, kernel, params)?.into_plan();
+        // A function that keeps the name keeps the mark a subquery's samples
+        // came with: upstream's `dropName || inputDropName`.
+        let (labels_expr, label_names, marked) = match op.drops_metric_name() {
+            false => (col(LABELS), input.label_names, input.marked),
+            true => {
+                let (expr, names, marked) = drop_name::mark(&input.label_names, self.reads(reads));
+                (expr.alias(LABELS), names, marked)
+            }
+        };
+        let plan = LogicalPlanBuilder::from(eval)
+            .project(with_histograms(canonical(labels_expr), histograms))?
             .build()?;
         Ok(Planned {
             histograms,
@@ -1988,6 +2182,115 @@ impl Planner<'_> {
             label_names,
             marked,
         })
+    }
+
+    /// `expr[range:step]`, upstream's `runSubquery`: `expr` over a grid of its
+    /// own, gathered into series by [`Gather`], and the windows a function
+    /// over it reads. The rows have no block: those of `expr` answer steps,
+    /// where the windows above need the samples before each of them.
+    async fn subquery(&mut self, sq: &SubqueryExpr) -> Result<(Planned, Params), EngineError> {
+        if sq.range_expr.is_some() || sq.step_expr.is_some() || sq.original_offset_expr.is_some() {
+            return Err(EngineError::Unsupported(
+                "a subquery with a duration expression".into(),
+            ));
+        }
+        let window_ms = duration_ms("the subquery range", sq.range_secs)?;
+        check_time_bound("the subquery range", window_ms)?;
+        let step_ms = match sq.step_secs {
+            // Upstream's `Step` is 0 for less than half a nanosecond too.
+            secs if secs < 0.5e-9 => {
+                i64::try_from(self.no_step_subquery_interval.as_millis()).unwrap_or(i64::MAX)
+            }
+            secs => duration_ms("the subquery step", secs)?,
+        };
+        if step_ms <= 0 {
+            return Err(EngineError::Query(format!(
+                "the subquery step must be at least 1ms, got {step_ms}ms"
+            )));
+        }
+        check_time_bound("the subquery step", step_ms)?;
+        let at_ms = resolve_at(sq.timestamp, sq.start_or_end, &self.bounds);
+        let params = Params {
+            start_ms: self.query.start_ms,
+            end_ms: self.query.end_ms,
+            step_ms: self.query.step_ms,
+            window_ms,
+            offset_ms: self.offset_ms(sq.original_offset_secs, at_ms)?,
+            at_ms,
+            reach: Reach::NONE,
+        };
+        check_selector_bounds(params.at_ms, params.offset_ms)?;
+        let (start_ms, end_ms) = subquery::evaluation_times(&params, step_ms);
+        // `evalSubquery` makes the offset of the windows anew, always.
+        let secs = sq.original_offset_secs;
+        let params = Params {
+            offset_ms: self.offset_within(Around::default(), secs, at_ms)?,
+            ..params
+        };
+        check_selector_bounds(params.at_ms, params.offset_ms)?;
+        // No step falls in any window. `expr` is planned over one step all the
+        // same, for its labels, and never runs.
+        let empty = end_ms < start_ms;
+        let inner = RangeQuery {
+            start_ms,
+            end_ms: end_ms.max(start_ms),
+            step_ms,
+            lookback_ms: self.query.lookback_ms,
+        };
+        check_time_bound("the start of the subquery", inner.start_ms)?;
+        check_time_bound("the end of the subquery", inner.end_ms)?;
+        check_steps(&inner)?;
+
+        let offset_ns = duration_ns("the offset", secs)?;
+        let range_ns = duration_ns("the subquery range", sq.range_secs)?;
+        let and = |around: Around| around.and(offset_ns, range_ns, at_ms);
+        let aligned = match inner.start_ms == self.query.start_ms {
+            true => and(self.aligned),
+            false => Around::default(),
+        };
+        let around = and(self.around);
+        let outer_around = std::mem::replace(&mut self.around, around);
+        let outer_aligned = std::mem::replace(&mut self.aligned, aligned);
+        let outer = std::mem::replace(&mut self.query, inner);
+        // The function above reads what `expr` answers, not samples of the
+        // store, so the store hears neither its name nor a `by` above it. All
+        // the metadata is read: series that differ in their name alone stay
+        // two series under the function.
+        let input = self.expr(&sq.expr, Above::default()).await;
+        self.query = outer;
+        self.around = outer_around;
+        self.aligned = outer_aligned;
+        let input = input?;
+
+        let stage = self.stage("subquery");
+        // Rebuilt for the reason `vector_scalar` rebuilds them.
+        let (labels_expr, _) = labels::keep(&input.label_names, |_| true);
+        let columns = vec![labels_expr.alias(LABELS), col(SAMPLES)];
+        let mut builder = LogicalPlanBuilder::from(input.plan).alias(stage)?;
+        if empty {
+            builder = builder.filter(lit(false))?;
+        }
+        let builder = builder.project(with_histograms(columns, input.histograms))?;
+        let rows = Planned {
+            plan: Gather::over(builder.build()?)?,
+            ..input
+        };
+        Ok((rows, params))
+    }
+
+    /// What [`Planner::subquery`] answers as the raw rows a kernel reads:
+    /// upstream's `evalSubquery`, which also forgets the counter resets the
+    /// histograms claim, since the steps skip and repeat samples.
+    fn subquery_series(&mut self, rows: Planned) -> Result<Planned, EngineError> {
+        let mut columns = whole_grid(col(LABELS), col(SAMPLES));
+        columns.push(col(SERIES_ID));
+        if rows.histograms {
+            columns.push(subquery::forget_resets().alias(HISTOGRAMS));
+        }
+        let plan = LogicalPlanBuilder::from(rows.plan)
+            .project(columns)?
+            .build()?;
+        Ok(Planned { plan, ..rows })
     }
 
     /// A range selector as the whole of an instant query: upstream's
@@ -2013,13 +2316,14 @@ impl Planner<'_> {
         }
         debug_assert_eq!(self.query.start_ms, self.query.end_ms);
         let boundary = boundary_of(vs);
+        let at_ms = resolve_at(vs.timestamp, vs.start_or_end, &self.bounds);
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
             step_ms: self.query.step_ms,
             window_ms: duration_ms("the range", ms.range_secs)?,
-            offset_ms: offset_ms(vs)?,
-            at_ms: resolve_at(vs, self.query),
+            offset_ms: self.offset_ms(vs.original_offset_secs, at_ms)?,
+            at_ms,
             reach: range_reach(boundary, self.query.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
@@ -2029,6 +2333,9 @@ impl Planner<'_> {
         // above the selector to name.
         let hints = self.hints(&params, Some(params.window_ms), Above::default());
         let (builder, label_names, histograms) = self.scan(vs, hints).await?;
+        let range_ns = duration_ns("the range", ms.range_secs)?;
+        let stored = self.stored_range(vs, at_ms, Some(range_ns))?;
+        let builder = self.within_stored(builder, histograms, &params, stored)?;
         // Both walk the series' chunks in order, as a range function does:
         // chunks may overlap, and `extendFloats` reads samples just outside
         // the window, which may lie in another one. It fails on a histogram
@@ -2056,7 +2363,7 @@ impl Planner<'_> {
         let param = agg.param.as_deref().ok_or_else(|| {
             EngineError::Query(format!("the {} aggregation needs a parameter", agg.op))
         })?;
-        StepParam::fold(&grid_of(self.query), |ts| scalar::fold(param, ts))
+        StepParam::fold(&grid_of(&self.query), |ts| scalar::fold(param, ts))
     }
 
     /// `topk`, `bottomk` and `limitk`. The answer is series of the input as
@@ -2267,15 +2574,22 @@ fn canonical(labels: datafusion::logical_expr::Expr) -> Vec<datafusion::logical_
     vec![labels, col(SAMPLES), col(BLOCK_START), col(BLOCK_END)]
 }
 
-fn offset_ms(vs: &VectorSelector) -> Result<i64, EngineError> {
-    duration_ms("the offset", vs.original_offset_secs)
+/// A range, step or offset given as float seconds, in milliseconds as upstream
+/// has them: its parser rounds to a `time.Duration`, in nanoseconds, and
+/// `durationMilliseconds` drops what is below the millisecond.
+fn duration_ms(what: &str, secs: f64) -> Result<i64, EngineError> {
+    Ok(duration_ns(what, secs)? / 1_000_000)
 }
 
-/// A range or offset given as float seconds. Non-finite or `i64`-sized
-/// input is a query error rather than the clamped value `as i64` gives.
-fn duration_ms(what: &str, secs: f64) -> Result<i64, EngineError> {
-    promql_common::model::secs_to_millis(secs)
-        .ok_or_else(|| EngineError::Query(format!("{what} {secs}s is out of range")))
+fn duration_ns(what: &str, secs: f64) -> Result<i64, EngineError> {
+    let ns = (secs * 1e9).round();
+    // `i64::MAX as f64` is 2^63, itself out of range, hence `<`.
+    if !(ns >= i64::MIN as f64 && ns < i64::MAX as f64) {
+        return Err(EngineError::Query(format!(
+            "{what} {secs}s is out of range"
+        )));
+    }
+    Ok(ns as i64)
 }
 
 /// `columns` followed by the `histograms` column where the input has one.
@@ -2330,8 +2644,12 @@ fn check_selector_bounds(at_ms: Option<i64>, offset_ms: i64) -> Result<(), Engin
 /// The `@` modifier's timestamp, with `start()`/`end()` resolved against
 /// the query. Upstream does this in `preprocessExpr`; our parser leaves it
 /// to the engine.
-fn resolve_at(vs: &VectorSelector, query: &RangeQuery) -> Option<i64> {
-    match (vs.timestamp, vs.start_or_end) {
+fn resolve_at(
+    timestamp: Option<i64>,
+    start_or_end: Option<AtModifier>,
+    query: &RangeQuery,
+) -> Option<i64> {
+    match (timestamp, start_or_end) {
         (Some(ts), _) => Some(ts),
         (None, Some(AtModifier::Start)) => Some(query.start_ms),
         (None, Some(AtModifier::End)) => Some(query.end_ms),
@@ -2436,15 +2754,6 @@ fn unwrap_arg(mut arg: &Expr) -> &Expr {
     }
 }
 
-/// The range selector a whole query is, however parenthesised: the one
-/// expression an instant query answers that is not a value per step.
-fn range_selector(expr: &Expr) -> Option<&MatrixSelector> {
-    match unwrap_arg(expr) {
-        Expr::MatrixSelector(ms) => Some(ms),
-        _ => None,
-    }
-}
-
 /// The text of a query that is nothing but a string literal, however
 /// parenthesised. Upstream evaluates `("Foo")` to the string `Foo` as it
 /// does `"Foo"`: `ParenExpr` is transparent in `eval`.
@@ -2487,6 +2796,10 @@ mod tests {
     use super::*;
     use crate::memory::MemorySeriesSource;
 
+    fn delayed() -> EngineOptions {
+        EngineOptions::new().with_delayed_name_removal(true)
+    }
+
     /// A store that keeps what it was asked, so a test can read the
     /// hints the planner built.
     #[derive(Debug, Default)]
@@ -2519,7 +2832,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true)
+        plan(&ctx.state(), &source, &expr, &range, &delayed())
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
@@ -2557,7 +2870,7 @@ mod tests {
         let source = Histograms(datafusion::arrow::datatypes::DataType::UInt64);
         let expr = promql_parser::parse_expr("x").expect("query parses");
         let range = RangeQuery::new(0, 60_000, 30_000);
-        let planned = plan(&ctx.state(), &source, &expr, &range, true).await;
+        let planned = plan(&ctx.state(), &source, &expr, &range, &delayed()).await;
         assert!(matches!(planned, Err(EngineError::Schema(_))));
     }
 
@@ -2598,7 +2911,7 @@ mod tests {
         )
         .parse_expr("x[5m] smoothed")
         .expect("query parses");
-        plan_instant(&ctx.state(), &source, &expr, 600_000, true)
+        plan_instant(&ctx.state(), &source, &expr, 600_000, &delayed())
             .await
             .expect("query plans");
         let matrix = source.seen.into_inner().unwrap();
@@ -2627,7 +2940,7 @@ mod tests {
                 &source,
                 &expr,
                 &RangeQuery::new(0, 0, 1000),
-                true,
+                &delayed(),
             )
             .await
             .expect_err(query);
@@ -2700,6 +3013,54 @@ mod tests {
         let one_step = RangeQuery::new(600_000, 600_000, 30_000);
         let hints = hints_of("x", one_step).await;
         assert_eq!(hints[0].step_ms, Some(30_000));
+    }
+
+    /// `getTimeRangesForSelector` and `getLastSubqueryInterval`: the selector
+    /// is read for the steps of the subquery. Upstream names the function over
+    /// the subquery where nothing is over the selector inside; that function
+    /// does not read these samples, so here nothing is named.
+    #[tokio::test]
+    async fn the_store_hears_the_grid_of_the_subquery() {
+        let range = RangeQuery::new(600_000, 1_210_000, 30_000);
+        let read = |h: &SelectHints| (h.start_ms, h.end_ms, h.window_ms, h.step_ms);
+
+        let hints = hints_of("sum by (pod) (rate(x[10m:45s] offset 1m))", range).await;
+        assert_eq!(hints.len(), 1);
+        // From the first multiple of 45s after -60s, less the lookback.
+        assert_eq!(
+            read(&hints[0]),
+            (-45_000 - 300_000, 1_140_000, 300_000, Some(45_000))
+        );
+        assert_eq!((&hints[0].func, &hints[0].grouping), (&None, &None));
+
+        let inner = "max_over_time(sum by (pod) (rate(x[2m]))[10m:45s] @ 900)";
+        let hints = hints_of(inner, range).await;
+        assert_eq!(
+            read(&hints[0]),
+            (315_000 - 120_000, 900_000, 120_000, Some(45_000))
+        );
+        assert_eq!(hints[0].func.as_deref(), Some("rate"));
+        assert!(hints[0].grouping.is_some());
+
+        // The grid is the query's again after the subquery.
+        let hints = hints_of("rate(x[10m:45s]) + x", range).await;
+        assert_eq!(read(&hints[1]), (300_000, 1_210_000, 300_000, Some(30_000)));
+    }
+
+    #[tokio::test]
+    async fn a_subquery_out_of_range_is_a_query_error() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for query in [
+            "rate(x[4e15:1e15])",
+            "rate(x[5m:4e15])",
+            "rate(x[5m:1m] offset 4e15)",
+            "rate(x[5m:1m] @ 4e15)",
+            "rate(x[2e15:1e15] offset 2e15)",
+            "rate(x[5m:0.0001])",
+        ] {
+            let err = plan_of(query, range).await.unwrap_err();
+            assert!(matches!(err, EngineError::Query(_)), "{query}: {err}");
+        }
     }
 
     /// `grouping` reaches through calls that keep each series' labels and
@@ -2775,7 +3136,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true).await
+        plan(&ctx.state(), &source, &expr, &range, &delayed()).await
     }
 
     #[tokio::test]
