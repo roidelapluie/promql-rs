@@ -247,7 +247,7 @@ impl Engine {
             .with_config(config)
             .with_runtime_env(options.execution.runtime_env.clone().unwrap_or_default())
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
-            .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
+            .with_optimizer_rules(labels::optimizer_rules())
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(labels::udf());
@@ -1105,5 +1105,44 @@ mod tests {
         assert_eq!(rows.len(), 1);
         // Window (0, 120s]: [20, 30, 40, 50] => max 50 - min 20 = 30
         assert_eq!(rows[0].values(), &[30.0]);
+    }
+
+    /// Each operator builds the labels anew. The size of the plan while it is
+    /// optimized has to grow with their number, not by a factor for each.
+    #[test]
+    fn optimizing_nested_operators_does_not_multiply_the_plan() {
+        let labels: Vec<String> = (0..10).map(|i| format!(r#"l{i}="v""#)).collect();
+        let line = format!("m{{{}}} 1x10", labels.join(","));
+        let source = MemorySeriesSource::from_descriptions(
+            &[promql_parser::parse_series_desc(&line).unwrap()],
+            60.0,
+        );
+        let engine = Engine::blocking().unwrap();
+        let largest = |operator: &str, depth: usize| {
+            let query = (0..depth).fold("m".to_string(), |q, _| operator.replace('Q', &q));
+            let range = RangeQuery::new(0, 600_000, 60_000);
+            let plan = engine.plan_async(&source, &query, &range);
+            let plan = engine.rt.as_ref().unwrap().block_on(plan).unwrap();
+            let state = engine.ctx.state();
+            let mut largest = 0;
+            state
+                .optimizer()
+                .optimize(plan, &state, |plan, _| {
+                    largest = largest.max(plan.display_indent().to_string().len());
+                })
+                .unwrap();
+            largest
+        };
+        for operator in [
+            "abs(Q)",
+            "Q * 2",
+            "(Q > 0)",
+            r#"label_replace(Q, "l1", "x$1", "l2", "(.*)")"#,
+            r#"label_replace(Q, "l1", "x$1", "l1", "(.*)")"#,
+            r#"sum by (l1) (label_join(Q, "l1", "-", "l1", "l2"))"#,
+        ] {
+            let (two, four) = (largest(operator, 2), largest(operator, 4));
+            assert!(four < 4 * two, "{operator}: {two} bytes, then {four}");
+        }
     }
 }

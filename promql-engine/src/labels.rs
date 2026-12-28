@@ -31,7 +31,8 @@ use datafusion::logical_expr::{
     col, lit, ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
-use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::extract_leaf_expressions::PushDownLeafProjections;
+use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::drop_name::{self, DROP_NAME};
@@ -179,9 +180,72 @@ impl ScalarUDFImpl for Labels {
     }
 }
 
+/// DataFusion's rules, with [`PushDownLabelReads`] in the place of the rule it
+/// wraps.
+pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    let bounded = PushDownLabelReads::default();
+    let mut rules = Optimizer::new().rules;
+    for rule in &mut rules {
+        if rule.name() == bounded.name() {
+            *rule = Arc::new(PushDownLabelReads::default());
+        }
+    }
+    rules.push(Arc::new(SimplifyLabelFields));
+    rules
+}
+
+/// [`PushDownLeafProjections`], through one constructor of a label set at most.
+///
+/// To push the read of a label below the projection that builds the labels, it
+/// copies the whole constructor into the read. A constructor reads every label,
+/// so each one below multiplies the plan by their number: four arithmetic
+/// operators over series with twenty labels took seconds to plan.
+#[derive(Debug, Default)]
+struct PushDownLabelReads(PushDownLeafProjections);
+
+impl OptimizerRule for PushDownLabelReads {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Projection(projection) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        match has_constructors(&projection.input, 2) {
+            true => Ok(Transformed::no(plan)),
+            false => self.0.rewrite(plan, config),
+        }
+    }
+}
+
+/// Whether a projection pushed into `plan` can meet `n` that build labels.
+fn has_constructors(plan: &LogicalPlan, mut n: usize) -> bool {
+    match plan {
+        // Nothing is pushed below these.
+        LogicalPlan::Aggregate(_) | LogicalPlan::Unnest(_) => return false,
+        LogicalPlan::Projection(p) if p.expr.iter().any(constructs_labels) => n -= 1,
+        _ => {}
+    }
+    n == 0 || plan.inputs().iter().any(|input| has_constructors(input, n))
+}
+
+fn constructs_labels(expr: &Expr) -> bool {
+    expr.exists(|expr| Ok(matches!(expr, Expr::ScalarFunction(f) if f.func.inner().is::<Labels>())))
+        .expect("the closure does not fail")
+}
+
 /// DataFusion simplifies `get_field` over its own struct constructors, but not over `promql_labels`.
 #[derive(Debug)]
-pub(crate) struct SimplifyLabelFields;
+struct SimplifyLabelFields;
 
 impl OptimizerRule for SimplifyLabelFields {
     fn name(&self) -> &str {
